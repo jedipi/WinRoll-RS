@@ -523,6 +523,13 @@ pub(super) fn self_test() -> Result<(), String> {
                     "Close",
                 ),
                 (
+                    State::InstallFailed("The update package does not match this installation.".into()),
+                    text("Could not install the update.\n\n{error}").replace(
+                        "{error}", text("The update package does not match this installation.")),
+                    Some("&Retry"),
+                    "Close",
+                ),
+                (
                     State::DownloadFailed("Update package SHA-256 does not match.".into()),
                     text("Could not download the update.\n\n{error}")
                         .replace("{error}", text("Update package SHA-256 does not match.")),
@@ -566,6 +573,23 @@ pub(super) fn self_test() -> Result<(), String> {
                     }
                 }
             }
+            CHECKER.lock().unwrap().state = State::InstallFailed("offline".into());
+            refresh();
+            unsafe {
+                SetFocus(GetDlgItem(hwnd, 10));
+            }
+            let tab = MSG {
+                hwnd: unsafe { GetDlgItem(hwnd, 10) },
+                message: WM_KEYDOWN,
+                wParam: 9,
+                ..Default::default()
+            };
+            if !dialog_message(&tab)
+                || unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() }
+                    != unsafe { GetDlgItem(hwnd, IDOK) }
+            {
+                return Err("Localized update Retry is not keyboard accessible".into());
+            }
         }
         CHECKER.lock().unwrap().state = State::Failed("offline".into());
         refresh();
@@ -573,18 +597,7 @@ pub(super) fn self_test() -> Result<(), String> {
             if IsWindowVisible(GetDlgItem(hwnd, IDOK)) == 0 {
                 return Err("Update error did not offer Retry".into());
             }
-            SetFocus(GetDlgItem(hwnd, 10));
-            let tab = MSG {
-                hwnd: GetDlgItem(hwnd, 10),
-                message: WM_KEYDOWN,
-                wParam: 9,
-                ..Default::default()
-            };
-            let navigated = dialog_message(&tab);
-            let focused = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
-            if !navigated || focused != GetDlgItem(hwnd, IDOK) {
-                return Err("Retry is not keyboard accessible".into());
-            }
+            SetFocus(GetDlgItem(hwnd, IDOK));
             let escape = MSG {
                 hwnd: GetDlgItem(hwnd, IDOK),
                 message: WM_KEYDOWN,

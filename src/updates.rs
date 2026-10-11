@@ -14,6 +14,7 @@ use std::{
 };
 
 mod install_mode;
+mod installed;
 mod portable;
 
 pub fn startup_status(status: &str) {
@@ -251,13 +252,7 @@ impl Checker {
         if !matches!(self.state, State::Staged(_)) {
             return false;
         }
-        if self
-            .staged
-            .as_ref()
-            .is_none_or(|package| package.path.extension().is_none_or(|ext| ext != "zip"))
-        {
-            self.staged = None;
-            self.state = State::InstallFailed("Installed updates are not supported yet.".into());
+        if self.staged.is_none() {
             return false;
         }
         self.state = State::Recovering;
@@ -471,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn installation_requires_verified_portable_package_and_recovery() {
+    fn installation_requires_verified_package_and_recovery() {
         let mut checker = Checker::new();
         checker.install_with(|_| panic!("Cannot install before verification"));
         for installed in [true, false] {
@@ -484,11 +479,7 @@ mod tests {
             });
             settle(&mut checker);
             checker.install_with(|_| panic!("Cannot install before recovery"));
-            assert_eq!(checker.recover(), !installed);
-            if installed {
-                assert!(matches!(checker.state, State::InstallFailed(_)));
-                continue;
-            }
+            assert!(checker.recover());
             let path = checker.staged.as_ref().unwrap().path.clone();
             checker.cancel();
             checker.install_with(|_| panic!("Canceled recovery cannot install or exit"));

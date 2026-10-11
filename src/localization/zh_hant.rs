@@ -6,13 +6,32 @@ pub(super) const LANGUAGE: Language = Language {
     windows_ids: &[0x0404, 0x0c04, 0x1404, 0x7c04],
     messages: &[
         (
-            "Portable update preparation timed out.",
-            "可攜版更新準備逾時。",
+            "The update package does not match this installation.",
+            "更新套件與此安裝不符。",
+        ),
+        ("Update installation failed.", "更新安裝失敗。"),
+        (
+            "The previous installation is saved at:",
+            "先前的安裝已儲存於：",
         ),
         (
-            "Portable update helper stopped unexpectedly.",
-            "可攜版更新助手意外停止。",
+            "The installed staging directory must be an update directory beside the target.",
+            "安裝版暫存目錄必須是目標旁的更新目錄。",
         ),
+        (
+            "The installer failed. The previous installation was restored.",
+            "安裝程式失敗。已還原先前的安裝。",
+        ),
+        (
+            "Cannot back up uninstall registration.",
+            "無法備份解除安裝登錄資訊。",
+        ),
+        (
+            "Cannot restore uninstall registration.",
+            "無法還原解除安裝登錄資訊。",
+        ),
+        ("Update preparation timed out.", "更新準備逾時。"),
+        ("Update helper stopped unexpectedly.", "更新助手意外停止。"),
         (
             "Cannot locate Windows PowerShell.",
             "找不到 Windows PowerShell。",
@@ -56,10 +75,6 @@ pub(super) const LANGUAGE: Language = Language {
         (
             "Could not install the update.\n\n{error}",
             "無法安裝更新。\n\n{error}",
-        ),
-        (
-            "Installed updates are not supported yet.",
-            "暫不支援安裝版更新。",
         ),
         (
             "Update installation stopped unexpectedly.",

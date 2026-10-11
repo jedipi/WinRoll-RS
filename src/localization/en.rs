@@ -6,12 +6,37 @@ pub(super) const LANGUAGE: Language = Language {
     windows_ids: &[0x0409],
     messages: &[
         (
-            "Portable update preparation timed out.",
-            "Portable update preparation timed out.",
+            "The update package does not match this installation.",
+            "The update package does not match this installation.",
+        ),
+        ("Update installation failed.", "Update installation failed."),
+        (
+            "The previous installation is saved at:",
+            "The previous installation is saved at:",
         ),
         (
-            "Portable update helper stopped unexpectedly.",
-            "Portable update helper stopped unexpectedly.",
+            "The installed staging directory must be an update directory beside the target.",
+            "The installed staging directory must be an update directory beside the target.",
+        ),
+        (
+            "The installer failed. The previous installation was restored.",
+            "The installer failed. The previous installation was restored.",
+        ),
+        (
+            "Cannot back up uninstall registration.",
+            "Cannot back up uninstall registration.",
+        ),
+        (
+            "Cannot restore uninstall registration.",
+            "Cannot restore uninstall registration.",
+        ),
+        (
+            "Update preparation timed out.",
+            "Update preparation timed out.",
+        ),
+        (
+            "Update helper stopped unexpectedly.",
+            "Update helper stopped unexpectedly.",
         ),
         (
             "Cannot locate Windows PowerShell.",
@@ -56,10 +81,6 @@ pub(super) const LANGUAGE: Language = Language {
         (
             "Could not install the update.\n\n{error}",
             "Could not install the update.\n\n{error}",
-        ),
-        (
-            "Installed updates are not supported yet.",
-            "Installed updates are not supported yet.",
         ),
         (
             "Update installation stopped unexpectedly.",

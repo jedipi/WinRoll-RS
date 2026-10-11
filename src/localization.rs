@@ -21,6 +21,10 @@ pub fn preference() -> u32 {
     PREFERENCE.load(Ordering::Relaxed)
 }
 
+pub fn language() -> u32 {
+    LANGUAGE.load(Ordering::Relaxed)
+}
+
 pub fn normalize_preference(value: u32) -> u32 {
     if value == 0 || LANGUAGES.iter().any(|language| language.id == value) {
         value

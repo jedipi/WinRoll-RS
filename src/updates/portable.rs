@@ -8,8 +8,10 @@ use std::{
 };
 
 pub(super) fn prepare(package: StagedPackage) -> Result<(), String> {
-    if super::install_mode::installed()? {
-        return Err("Installed updates are not supported yet.".into());
+    let installed = super::install_mode::installed()?;
+    let extension = if installed { "exe" } else { "zip" };
+    if package.path.extension().is_none_or(|ext| ext != extension) {
+        return Err("The update package does not match this installation.".into());
     }
     let target = std::env::current_exe().map_err(|e| e.to_string())?;
     let directory = tempfile::Builder::new()
@@ -20,12 +22,25 @@ pub(super) fn prepare(package: StagedPackage) -> Result<(), String> {
                 .ok_or("Cannot locate the executable directory.")?,
         )
         .map_err(|e| e.to_string())?;
-    let archive = directory.path().join("package.zip");
+    let archive = directory.path().join(if installed {
+        "setup.exe"
+    } else {
+        "package.zip"
+    });
     fs::copy(&package.path, &archive).map_err(|e| e.to_string())?;
     let script = directory.path().join("install.ps1");
-    fs::write(&script, HELPER).map_err(|e| e.to_string())?;
+    fs::write(
+        &script,
+        if installed {
+            super::installed::HELPER
+        } else {
+            HELPER
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let messages = HELPER_ERRORS
         .iter()
+        .chain(super::installed::HELPER_ERRORS)
         .map(|key| format!("{key}\t{}\n", crate::localization::text(key)))
         .collect::<String>();
     fs::write(directory.path().join("messages.txt"), messages).map_err(|e| e.to_string())?;
@@ -46,13 +61,31 @@ pub(super) fn prepare(package: StagedPackage) -> Result<(), String> {
         .arg(&archive)
         .arg(directory.path())
         .arg(std::process::id().to_string())
-        .arg(crate::localization::text("Portable update failed."))
+        .arg(crate::localization::text(if installed {
+            "Update installation failed."
+        } else {
+            "Portable update failed."
+        }))
         .arg(crate::localization::text(
             "The previous version was restored. Please try the update again.",
         ))
-        .arg(crate::localization::text(
-            "The previous executable is saved at:",
-        ))
+        .arg(crate::localization::text(if installed {
+            "The previous installation is saved at:"
+        } else {
+            "The previous executable is saved at:"
+        }))
+        .args(if installed {
+            vec![
+                match crate::localization::language() {
+                    2 => "chinesesimplified",
+                    3 => "chinesetraditional",
+                    _ => "english",
+                },
+                crate::localization::text("Installing update and restarting WinRoll..."),
+            ]
+        } else {
+            vec![]
+        })
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -65,12 +98,12 @@ pub(super) fn prepare(package: StagedPackage) -> Result<(), String> {
             break Err(error);
         }
         match child.try_wait() {
-            Ok(Some(_)) => break Err("Portable update helper stopped unexpectedly.".into()),
+            Ok(Some(_)) => break Err("Update helper stopped unexpectedly.".into()),
             Err(error) => break Err(error.to_string()),
             Ok(None) => {}
         }
         if Instant::now() >= deadline {
-            break Err("Portable update preparation timed out.".into());
+            break Err("Update preparation timed out.".into());
         }
         thread::sleep(Duration::from_millis(20));
     };
