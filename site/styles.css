@@ -32,6 +32,8 @@ nav { min-height: 98px; display: flex; align-items: center; justify-content: spa
 .brand > .accent { margin-left: -6px; }
 .navlinks { display: flex; align-items: center; gap: 42px; font-size: 15px; }
 .navlinks a { text-decoration: none; white-space: nowrap; }
+.languages { min-height: 0; justify-content: flex-end; flex-wrap: wrap; gap: 18px; padding-block: 0 16px; font-size: 14px; }
+.languages [aria-current="page"] { color: var(--accent); font-weight: 600; }
 .hero { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 58px; align-items: center; padding-block: 18px 56px; }
 .hero-copy { padding-top: 0; }
 .hero-media { min-width: 0; }

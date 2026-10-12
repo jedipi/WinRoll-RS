@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="WinRoll RS 是 Windows 窗口工具。将窗口卷起，只留下标题栏，腾出桌面空间。">
+  <meta name="color-scheme" content="light dark">
+  <title>WinRoll RS — 在 Windows 10 和 11 上将窗口卷起，只留下标题栏。</title>
+  <link rel="preload" as="image" href="assets/winroll-desktop.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">跳至主要内容</a>
+  <header class="wrap">
+    <nav aria-label="主导航">
+      <a class="brand" href="#" aria-label="WinRoll RS 首页"><span class="icon brand-icon" aria-hidden="true"></span>WinRoll <span class="accent">RS</span></a>
+      <div class="navlinks"><a href="#how-it-works">操作方式</a><a href="#get-started">开始使用</a><a href="https://github.com/jedipi/WinRoll-RS">GitHub</a></div>
+    </nav>
+    <nav class="languages" aria-label="语言"><a href="index.html" lang="en" hreflang="en">English</a><a href="index-HANT.html" lang="zh-Hant" hreflang="zh-Hant">繁體中文</a><a href="index-HANS.html" lang="zh-Hans" hreflang="zh-Hans" aria-current="page">简体中文</a></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <figure class="hero-media">
+        <video controls playsinline preload="metadata" poster="assets/winroll-desktop.png" width="1920" height="1080" aria-label="WinRoll RS 20 秒产品介绍视频">
+          <source src="assets/winroll-promo.mp4" type="video/mp4">
+          <track kind="captions" src="assets/winroll-promo.vtt" srclang="en" label="English">
+          <track kind="captions" src="assets/winroll-promo-zh-Hant.vtt" srclang="zh-Hant" label="繁體中文">
+          <track kind="captions" src="assets/winroll-promo-zh-Hans.vtt" srclang="zh-Hans" label="简体中文" default>
+          <p><a href="assets/winroll-promo.mp4">下载 WinRoll RS 介绍视频。</a></p>
+        </video>
+      </figure>
+      <div class="hero-copy">
+        <h1 id="hero-title">卷起窗口。<br><span class="accent">腾出空间。</span></h1>
+        <p>右键单击，将适用的窗口卷起，只留下标题栏。需要时再展开，让工作空间保持宽敞整洁。</p>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/jedipi/WinRoll-RS/releases"><span class="icon github-icon" aria-hidden="true"></span>查看发布版本 <span class="icon arrow-right" aria-hidden="true"></span></a>
+          <a class="text-link" href="#how-it-works">了解操作方式 <span class="icon arrow-down" aria-hidden="true"></span></a>
+        </div>
+      </div>
+    </section>
+    <section id="how-it-works" class="how-section wrap" aria-labelledby="how-title">
+      <div class="how-intro">
+        <h2 id="how-title">右键单击。<br><span class="accent">卷起窗口。</span></h2>
+        <p>暂时不用的窗口仍然开着，随时可用。需要时再展开。</p>
+      </div>
+      <div class="gestures">
+        <article class="gesture"><img src="assets/right-click-v2.png" width="180" height="110" alt="" loading="lazy"><div><h3>右键单击标题栏空白处</h3><p>右键单击适用窗口的标题栏空白处，即可卷起窗口。再次右键单击即可展开。</p></div></article>
+        <article class="gesture"><img src="assets/left-drag-v2.png" width="180" height="110" alt="" loading="lazy"><div><h3>拖动以移动</h3><p>用鼠标左键拖动已卷起的标题栏，即可移动窗口，内容会保持收起。左键单击可让窗口获得焦点。</p></div></article>
+      </div>
+    </section>
+    <section class="tray-section wrap" aria-labelledby="tray-title">
+      <figure class="tray-image"><img src="assets/winroll-tray.png" width="250" height="128" alt="WinRoll RS 系统托盘菜单，包含暂停、全部展开、关于 WinRoll RS 和退出。" loading="lazy"></figure>
+      <div class="tray-content">
+        <h2 id="tray-title">通过系统托盘操作</h2>
+        <p>让窗口保持卷起，需要时展开，并安全退出程序。</p>
+        <dl class="tray-controls">
+          <div><dt>暂停 / 启用</dt><dd>暂停卷起与展开操作，让窗口保持卷起。选择启用即可恢复操作。</dd></div>
+          <div><dt>全部展开</dt><dd>展开受管理的窗口，保留当前的暂停或启用状态。</dd></div>
+          <div><dt>退出</dt><dd>退出前先展开窗口。若展开失败，可通过系统托盘重试。</dd></div>
+        </dl>
+      </div>
+    </section>
+    <section id="get-started" class="start-section wrap" aria-labelledby="start-title">
+      <div class="start-heading"><h2 id="start-title">开始使用</h2><p>用 Rust 编写的单个 x64 便携式可执行文件，不注入 DLL。请以普通权限运行，无需管理员权限。</p><a class="text-link" href="https://github.com/jedipi/WinRoll-RS/blob/main/README-HANS.md">阅读使用指南 <span class="icon arrow-right" aria-hidden="true"></span></a></div>
+      <div class="build"><h3>从源代码构建</h3><p>需要 Rust 的 Windows MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK。</p><pre><code>git clone https://github.com/jedipi/WinRoll-RS.git
+cd WinRoll-RS
+cargo build --release --locked
+.\target\release\winroll.exe</code></pre></div>
+    </section>
+  </main>
+  <footer class="wrap"><p>WinRoll RS 由 Kin Tam 制作。</p><a href="https://github.com/jedipi/WinRoll-RS/issues">反馈问题</a></footer>
+</body>
+</html>
