@@ -32,6 +32,7 @@ use windows_sys::{
     core::w,
 };
 
+mod caption_clip;
 mod tray_windows;
 
 use crate::localization::{self, text};
@@ -80,6 +81,8 @@ static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 // Only the self-test's process-owned fixture consults this switch.
 static FIXTURE_REFUSES_EXPANSION: AtomicIsize = AtomicIsize::new(0);
 static FIXTURE_MIN_TRACK: AtomicBool = AtomicBool::new(false);
+static FIXTURE_MIN_HEIGHT: AtomicIsize = AtomicIsize::new(0);
+static FIXTURE_DELAYS_CLIP: AtomicIsize = AtomicIsize::new(0);
 static FIXTURE_CAPTION_EVERYWHERE: AtomicBool = AtomicBool::new(false);
 static FIXTURE_REFUSES_SHOW: AtomicIsize = AtomicIsize::new(0);
 static FIXTURE_DELAYS_HIDE: AtomicIsize = AtomicIsize::new(0);
@@ -119,6 +122,9 @@ struct Saved {
     target: Target,
     marker: usize,
     dpi: u32,
+    caption_clip: caption_clip::CaptionClip,
+    clip_insets: Option<(i32, i32)>,
+    pending_unroll: bool,
 }
 struct Manager {
     hidden: HashMap<u32, tray_windows::Hidden>,
@@ -784,21 +790,30 @@ impl Manager {
             log("REJECT: could not mark window identity");
             return;
         }
+        let clip_insets = caption_clip::firefox_frame_insets(hwnd, target.rect);
         self.windows.insert(
             target.hwnd,
             Saved {
                 target,
                 marker,
                 dpi,
+                caption_clip: Default::default(),
+                clip_insets,
+                pending_unroll: false,
             },
         );
-        if self.resize(
-            target.hwnd,
-            target.rect.left,
-            target.rect.top,
-            width,
-            height,
-        ) {
+        let rolled = if let Some((left, right)) = clip_insets {
+            self.change_clip(target.hwnd, Some([left, 0, width - right, height])) != Some(false)
+        } else {
+            self.roll_to_caption(
+                target.hwnd,
+                target.rect.left,
+                target.rect.top,
+                width,
+                height,
+            )
+        };
+        if rolled {
             log(format!(
                 "ROLL hwnd={:#x} pid={} dpi={} expanded={}x{} rolled={}x{}",
                 target.hwnd, target.pid, dpi, width, old_height, width, height
@@ -810,12 +825,43 @@ impl Manager {
         }
     }
 
+    fn roll_to_caption(&mut self, key: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
+        let expanded = dimensions(self.windows[&key].target.rect).1;
+        match self.resize_height(key, x, y, width, height..=expanded - 1) {
+            Some(actual) if actual == height => true,
+            // Some applications enforce their own minimum after accepting the resize.
+            Some(_) => self.change_clip(key, Some([0, 0, width, height])) != Some(false),
+            None => false,
+        }
+    }
+
+    fn change_clip(&mut self, key: isize, desired: Option<[i32; 4]>) -> Option<bool> {
+        let saved = self.windows.get_mut(&key).unwrap();
+        saved.caption_clip.change(
+            saved.target,
+            saved.marker,
+            &self.property,
+            desired,
+            saved.clip_insets.is_some(),
+        )
+    }
+
     fn resize(&self, key: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
-        let Some(saved) = self.windows.get(&key) else {
-            return false;
-        };
+        self.resize_height(key, x, y, width, height..=height)
+            .is_some()
+    }
+
+    fn resize_height(
+        &self,
+        key: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        heights: std::ops::RangeInclusive<i32>,
+    ) -> Option<i32> {
+        let saved = self.windows.get(&key)?;
         if !self.owns(saved) {
-            return false;
+            return None;
         }
         // ASYNC avoids blocking on a hung target; retain recovery state until geometry is observed.
         if unsafe {
@@ -825,7 +871,7 @@ impl Manager {
                 x,
                 y,
                 width,
-                height,
+                *heights.start(),
                 SWP_NOZORDER
                     | SWP_NOACTIVATE
                     | SWP_NOOWNERZORDER
@@ -834,33 +880,44 @@ impl Manager {
             )
         } == 0
         {
-            return false;
+            return None;
         }
         let deadline = Instant::now() + Duration::from_millis(350);
         let mut stable = 0;
+        let mut previous = None;
         while Instant::now() < deadline {
             if !self.owns(saved) {
-                return false;
+                return None;
             }
-            if rect(key as HWND)
-                .is_some_and(|r| r.left == x && r.top == y && dimensions(r) == (width, height))
-            {
+            let observed = rect(key as HWND)
+                .filter(|r| r.left == x && r.top == y && dimensions(*r).0 == width)
+                .map(|r| dimensions(r).1)
+                .filter(|h| heights.contains(h));
+            if observed.is_some() && previous == observed {
                 stable += 1;
-                if stable == 5 {
-                    return true;
+                if stable == 4 {
+                    return observed;
                 }
             } else {
                 stable = 0;
             }
+            previous = observed;
             thread::sleep(Duration::from_millis(20));
         }
-        false
+        None
     }
 
     fn maintain_rolled_size(&mut self) {
         for key in self.windows.keys().copied().collect::<Vec<_>>() {
             let saved = &self.windows[&key];
             if !self.owns(saved) {
+                continue;
+            }
+            if saved.caption_clip.is_pending() {
+                continue;
+            }
+            if saved.pending_unroll {
+                self.unroll(key);
                 continue;
             }
             let dpi = unsafe { GetDpiForWindow(key as HWND) };
@@ -874,7 +931,16 @@ impl Manager {
             // Keep the saved physical width: DPI-driven width changes shift the
             // monitor boundary while a rolled window is being dragged.
             let width = dimensions(saved.target.rect).0;
-            if height > 0 && dimensions(current) != (width, height) {
+            let previous_dpi = saved.dpi;
+            if saved.caption_clip.is_active() {
+                let (left, right) = saved.clip_insets.unwrap_or_default();
+                if self.change_clip(key, Some([left, 0, dimensions(current).0 - right, height]))
+                    == Some(false)
+                {
+                    self.unroll(key);
+                    continue;
+                }
+            } else if height > 0 && dimensions(current) != (width, height) {
                 if DRAG_ACTIVE.load(Ordering::Relaxed) {
                     // The target can resize itself in WM_DPICHANGED. Do not rewind its
                     // position or block subsequent mouse updates while correcting height.
@@ -896,14 +962,14 @@ impl Manager {
                     }
                     continue;
                 }
-                if !self.resize(key, current.left, current.top, width, height) {
+                if !self.roll_to_caption(key, current.left, current.top, width, height) {
                     continue;
                 }
                 log(format!(
                     "ROLLED height corrected hwnd={key:#x} dpi={dpi} height={height}"
                 ));
             }
-            if dpi != saved.dpi {
+            if dpi != previous_dpi {
                 self.windows.get_mut(&key).unwrap().dpi = dpi;
                 log(format!(
                     "DPI hwnd={key:#x} dpi={dpi} rolled_height={height}"
@@ -920,9 +986,32 @@ impl Manager {
             return;
         }
         let hwnd = position.key as HWND;
+        if saved.clip_insets.is_some() {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    position.x,
+                    position.y,
+                    0,
+                    0,
+                    SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | SWP_NOSENDCHANGING
+                        | SWP_ASYNCWINDOWPOS,
+                );
+            }
+            return;
+        }
         let width = dimensions(saved.target.rect).0;
         let dpi = unsafe { GetDpiForWindow(hwnd) };
-        let height = rolled_height(dpi);
+        let height = if saved.caption_clip.is_active() {
+            let Some(current) = rect(hwnd) else { return };
+            dimensions(current).1
+        } else {
+            rolled_height(dpi)
+        };
         if dpi == 0 || height <= 0 {
             return;
         }
@@ -1008,6 +1097,14 @@ impl Manager {
             log("CLEAN: closed or replaced window");
             return;
         }
+        if saved.caption_clip.is_active() {
+            let cleared = self.change_clip(key, None);
+            self.windows.get_mut(&key).unwrap().pending_unroll = cleared.is_none();
+            if cleared != Some(true) {
+                return;
+            }
+        }
+        let saved = &self.windows[&key];
         let Some(current) = rect(key as HWND) else {
             return;
         };
@@ -1036,7 +1133,9 @@ impl Manager {
             "UNROLL attempt hwnd={key:#x} dpi={}->{} size={width}x{height} position={x},{y}",
             saved.dpi, current_dpi
         ));
-        if self.resize(key, x, y, width, height) {
+        let already_expanded = saved.clip_insets.is_some()
+            && (current.left, current.top, dimensions(current)) == (x, y, (width, height));
+        if already_expanded || self.resize(key, x, y, width, height) {
             unsafe {
                 RemovePropW(key as HWND, self.property.as_ptr());
             }
@@ -2400,19 +2499,22 @@ pub fn run() -> Result<(), String> {
             for key in stale {
                 manager.transparent.remove(&key);
             }
-            if changed && RECOVERY_PENDING.load(Ordering::Relaxed) {
-                manager.publish_recovery();
-                unsafe {
-                    PostMessageW(tray_key as HWND, TRAY_UPDATE, 0, 0);
-                }
-            }
             if let Ok(mut pending) = DRAG_POSITION.lock()
                 && let Some(position) = pending.take()
             {
                 drop(pending);
                 manager.move_rolled(position);
             }
+            let managed_before = manager.windows.len();
             manager.maintain_rolled_size();
+            if (changed || managed_before != manager.windows.len())
+                && RECOVERY_PENDING.load(Ordering::Relaxed)
+            {
+                manager.publish_recovery();
+                unsafe {
+                    PostMessageW(tray_key as HWND, TRAY_UPDATE, 0, 0);
+                }
+            }
             if manager.exit_pending
                 && manager.windows.is_empty()
                 && manager.topmost.is_empty()
@@ -2676,6 +2778,55 @@ fn self_test(interactive: bool) -> Result<(), String> {
             x: initial.right - 25,
             y: point.y,
         };
+        FIXTURE_MIN_HEIGHT.store(key, Ordering::Relaxed);
+        manager.toggle(manager.probe(point).ok_or("Fixture caption unavailable")?);
+        manager.maintain_rolled_size();
+        let below_caption = POINT {
+            x: point.x,
+            y: initial.top + rolled_height(dpi) + 5,
+        };
+        if !manager.windows.contains_key(&key)
+            || unsafe { GetAncestor(WindowFromPoint(below_caption), GA_ROOT) } == hwnd
+        {
+            return Err(
+                "Window enforcing a minimum height did not stay rolled to its caption".into(),
+            );
+        }
+        manager.toggle(manager.probe(point).ok_or("Rolled caption unavailable")?);
+        FIXTURE_MIN_HEIGHT.store(0, Ordering::Relaxed);
+        if manager.windows.contains_key(&key)
+            || rect(hwnd).map(bounds) != Some(bounds(initial))
+            || unsafe { GetAncestor(WindowFromPoint(below_caption), GA_ROOT) } != hwnd
+        {
+            return Err("Minimum-height fixture did not fully unroll".into());
+        }
+        // Request unroll while the target is still processing the caption clip.
+        FIXTURE_MIN_HEIGHT.store(key, Ordering::Relaxed);
+        FIXTURE_DELAYS_CLIP.store(key, Ordering::Relaxed);
+        manager.toggle(manager.probe(point).ok_or("Fixture caption unavailable")?);
+        if !manager
+            .windows
+            .get(&key)
+            .is_some_and(|s| s.caption_clip.is_pending())
+        {
+            return Err("Slow window region change blocked the manager".into());
+        }
+        manager.unroll(key);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while manager.windows.contains_key(&key) && Instant::now() < deadline {
+            manager.maintain_rolled_size();
+            thread::sleep(Duration::from_millis(10));
+        }
+        FIXTURE_MIN_HEIGHT.store(0, Ordering::Relaxed);
+        if manager.windows.contains_key(&key)
+            || rect(hwnd).map(bounds) != Some(bounds(initial))
+            || unsafe { GetAncestor(WindowFromPoint(below_caption), GA_ROOT) } != hwnd
+        {
+            return Err("Unroll during a slow clip failed to restore the full window".into());
+        }
+        log(
+            "PASS minimum-height caption clip, click-through and restoration during a delayed clip",
+        );
         for (point, expected) in [(point, HTCAPTION), (close_point, HTCLOSE)] {
             if manager
                 .probe_hits(point, &[HTCAPTION, HTCLOSE])
@@ -3951,6 +4102,12 @@ unsafe extern "system" fn fixture_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
             return 0;
         }
         if message == WM_WINDOWPOSCHANGING {
+            if FIXTURE_DELAYS_CLIP
+                .compare_exchange(hwnd as isize, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                thread::sleep(Duration::from_millis(600));
+            }
             let position = &mut *(l as *mut WINDOWPOS);
             if FIXTURE_REFUSES_HIDE.load(Ordering::Relaxed) == hwnd as isize {
                 position.flags &= !SWP_HIDEWINDOW;
@@ -3964,6 +4121,22 @@ unsafe extern "system" fn fixture_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
             }
             if FIXTURE_REFUSES_SHOW.load(Ordering::Relaxed) == hwnd as isize {
                 position.flags &= !SWP_SHOWWINDOW;
+            }
+        }
+        if message == WM_WINDOWPOSCHANGED
+            && FIXTURE_MIN_HEIGHT.load(Ordering::Relaxed) == hwnd as isize
+        {
+            let position = &*(l as *const WINDOWPOS);
+            if position.flags & SWP_NOSIZE == 0 && position.cy < 160 {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    position.cx,
+                    160,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                );
             }
         }
         if message == WM_WINDOWPOSCHANGED
