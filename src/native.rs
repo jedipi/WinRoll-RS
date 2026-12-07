@@ -1947,11 +1947,13 @@ fn refresh_bindings_language(hwnd: HWND) {
             (BIND_HEADER_BUTTON, "Button"),
             (BIND_HEADER_CLICK, "Click"),
             (BIND_HEADER_MODIFIER, "Modifier"),
-            (BIND_INTERVAL_LABEL, "Double-click &interval:"),
-            (BIND_INTERVAL_UNIT, "ms"),
+            (
+                BIND_INTERVAL_LABEL,
+                "Double-click &window (max time between clicks):",
+            ),
             (
                 BIND_NOTE,
-                "A double-click gesture delays the window's reaction to a single click by the interval.",
+                "A double-click gesture delays the program's reaction to a single click by this time.",
             ),
             (BIND_RESET, "&Reset to defaults"),
             (BIND_CLOSE, "Close"),
@@ -1986,6 +1988,7 @@ fn refresh_bindings_language(hwnd: HWND) {
             // Clearing a dropdown drops its selection; show the gesture again.
             write_binding_row(hwnd, row, bindings.get(action));
         }
+        update_interval_value(hwnd);
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
@@ -2472,7 +2475,7 @@ fn show_auxiliary(owner: HWND, window: Auxiliary) {
 // Mouse bindings window. One row per action: a Button dropdown whose first entry is
 // "Disabled", then Click and Modifier dropdowns. Changes apply at once, like Options.
 const BINDINGS_WIDTH: i32 = 380;
-const BINDINGS_HEIGHT: i32 = 336;
+const BINDINGS_HEIGHT: i32 = 348;
 const BIND_HEADER_ACTION: i32 = 20;
 const BIND_HEADER_BUTTON: i32 = 21;
 const BIND_HEADER_CLICK: i32 = 22;
@@ -2483,8 +2486,8 @@ const BIND_BUTTONS: i32 = 40;
 const BIND_CLICKS: i32 = 50;
 const BIND_MODIFIERS: i32 = 60;
 const BIND_INTERVAL_LABEL: i32 = 70;
-const BIND_INTERVAL_EDIT: i32 = 71;
-const BIND_INTERVAL_UNIT: i32 = 72;
+const BIND_INTERVAL_SLIDER: i32 = 71;
+const BIND_INTERVAL_VALUE: i32 = 72;
 const BIND_NOTE: i32 = 73;
 const BIND_RESET: i32 = 74;
 const BIND_CLOSE: i32 = 75;
@@ -2611,63 +2614,49 @@ fn apply_binding_row(hwnd: HWND, row: usize) {
     }
 }
 
-/// Validates and saves the interval box. An invalid entry reverts to the saved value
-/// and, when `report`, explains the accepted range.
-fn apply_interval(hwnd: HWND, report: bool) {
-    let current = BINDINGS.lock().unwrap().interval;
-    // SAFETY: called on the UI thread; the interval box exists for the window's life.
-    let entered = unsafe {
-        let edit = GetDlgItem(hwnd, BIND_INTERVAL_EDIT);
-        let mut buffer = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
-        let read = GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
-        String::from_utf16_lossy(&buffer[..read.max(0) as usize])
-            .trim()
-            .to_owned()
-    };
-    let applied = match entered
-        .parse::<u32>()
-        .ok()
-        .and_then(bindings::validate_interval)
-    {
-        Some(ms) if ms == current => true,
-        Some(ms) => match crate::transparency_settings::save_interval(ms) {
-            Ok(()) => {
-                BINDINGS.lock().unwrap().interval = ms;
-                true
-            }
-            Err(error) => {
-                if report {
-                    bindings_settings_error(hwnd, &error);
-                }
-                false
-            }
-        },
-        None => {
-            if report {
-                bindings_error(
-                    hwnd,
-                    &text("Interval must be between {min} and {max} milliseconds.")
-                        .replace("{min}", &Bindings::MIN_INTERVAL.to_string())
-                        .replace("{max}", &Bindings::MAX_INTERVAL.to_string()),
-                );
-            }
-            false
-        }
-    };
-    if !applied {
-        // SAFETY: called on the UI thread; the interval box exists for the window's life.
-        unsafe {
-            SetWindowTextW(
-                GetDlgItem(hwnd, BIND_INTERVAL_EDIT),
-                wide_text(&current.to_string()).as_ptr(),
-            );
-        }
+/// Shows the window slider's value next to it, e.g. "300 ms".
+fn update_interval_value(hwnd: HWND) {
+    let ms = BINDINGS.lock().unwrap().interval;
+    let value = format!("{} {}", ms, text("ms"));
+    // SAFETY: called on the UI thread; the value label exists for the window's life.
+    unsafe {
+        SetWindowTextW(
+            GetDlgItem(hwnd, BIND_INTERVAL_VALUE),
+            wide_text(&value).as_ptr(),
+        );
     }
 }
 
-/// Restores the classic gestures and interval.
+/// Applies the window slider at once; a failed save snaps the slider back.
+fn apply_interval_slider(hwnd: HWND) {
+    // SAFETY: called on the UI thread; the slider exists for the window's life.
+    let (slider, ms) = unsafe {
+        (
+            GetDlgItem(hwnd, BIND_INTERVAL_SLIDER),
+            SendMessageW(GetDlgItem(hwnd, BIND_INTERVAL_SLIDER), TBM_GETPOS, 0, 0) as u32,
+        )
+    };
+    let current = BINDINGS.lock().unwrap().interval;
+    if ms == current {
+        return;
+    }
+    match crate::transparency_settings::save_interval(ms) {
+        Ok(()) => BINDINGS.lock().unwrap().interval = ms,
+        Err(error) => {
+            // SAFETY: called on the UI thread; the slider exists for the window's life.
+            unsafe {
+                SendMessageW(slider, TBM_SETPOS, 1, current as isize);
+            }
+            bindings_settings_error(hwnd, &error);
+        }
+    }
+    update_interval_value(hwnd);
+}
+
+/// Restores the classic gestures and the Windows double-click speed as the window.
 fn reset_bindings(hwnd: HWND) {
-    let defaults = Bindings::defaults();
+    let mut defaults = Bindings::defaults();
+    defaults.interval = crate::transparency_settings::system_interval();
     let saved = crate::transparency_settings::save_bindings(&defaults)
         .and_then(|()| crate::transparency_settings::save_interval(defaults.interval));
     match saved {
@@ -2676,13 +2665,16 @@ fn reset_bindings(hwnd: HWND) {
             for (row, action) in Action::ALL.into_iter().enumerate() {
                 write_binding_row(hwnd, row, defaults.get(action));
             }
-            // SAFETY: called on the UI thread; the interval box exists for the window's life.
+            // SAFETY: called on the UI thread; the slider exists for the window's life.
             unsafe {
-                SetWindowTextW(
-                    GetDlgItem(hwnd, BIND_INTERVAL_EDIT),
-                    wide_text(&defaults.interval.to_string()).as_ptr(),
+                SendMessageW(
+                    GetDlgItem(hwnd, BIND_INTERVAL_SLIDER),
+                    TBM_SETPOS,
+                    1,
+                    defaults.interval as isize,
                 );
             }
+            update_interval_value(hwnd);
             update_bindings_note(hwnd);
         }
         Err(error) => bindings_settings_error(hwnd, &error),
@@ -2723,21 +2715,21 @@ unsafe extern "system" fn bindings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     (BIND_HEADER_MODIFIER, "Modifier", 296, 12, 72, 20),
                     (
                         BIND_NOTE,
-                        "A double-click gesture delays the window's reaction to a single click by the interval.",
+                        "A double-click gesture delays the program's reaction to a single click by this time.",
                         12,
-                        244,
+                        258,
                         356,
                         36,
                     ),
                     (
                         BIND_INTERVAL_LABEL,
-                        "Double-click &interval:",
+                        "Double-click &window (max time between clicks):",
                         12,
-                        210,
-                        136,
+                        200,
+                        356,
                         20,
                     ),
-                    (BIND_INTERVAL_UNIT, "ms", 212, 210, 40, 20),
+                    (BIND_INTERVAL_VALUE, "", 318, 224, 62, 20),
                 ] {
                     create(w!("STATIC"), label, 0, 0, id, x, y, width, height);
                 }
@@ -2791,17 +2783,35 @@ unsafe extern "system" fn bindings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     );
                     write_binding_row(hwnd, row, bindings.get(action));
                 }
-                create(
-                    w!("EDIT"),
-                    &bindings.interval.to_string(),
-                    WS_TABSTOP | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32,
-                    WS_EX_CLIENTEDGE,
-                    BIND_INTERVAL_EDIT,
-                    150,
-                    208,
-                    56,
-                    24,
+                // The window slider is a common control, like the transparency slider.
+                let controls = INITCOMMONCONTROLSEX {
+                    dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_BAR_CLASSES,
+                };
+                if InitCommonControlsEx(&controls) == 0 {
+                    return -1;
+                }
+                let slider = create(
+                    TRACKBAR_CLASSW,
+                    "",
+                    WS_TABSTOP | TBS_AUTOTICKS,
+                    0,
+                    BIND_INTERVAL_SLIDER,
+                    12,
+                    220,
+                    300,
+                    30,
                 );
+                SendMessageW(
+                    slider,
+                    TBM_SETRANGE,
+                    1,
+                    ((Bindings::MAX_INTERVAL << 16) | Bindings::MIN_INTERVAL) as isize,
+                );
+                SendMessageW(slider, TBM_SETPAGESIZE, 0, 50);
+                SendMessageW(slider, TBM_SETTICFREQ, 100, 0);
+                SendMessageW(slider, TBM_SETPOS, 1, bindings.interval as isize);
+                update_interval_value(hwnd);
                 create(
                     w!("BUTTON"),
                     "&Reset to defaults",
@@ -2809,7 +2819,7 @@ unsafe extern "system" fn bindings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     0,
                     BIND_RESET,
                     12,
-                    292,
+                    304,
                     130,
                     28,
                 );
@@ -2820,7 +2830,7 @@ unsafe extern "system" fn bindings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     0,
                     BIND_CLOSE,
                     288,
-                    292,
+                    304,
                     80,
                     28,
                 );
@@ -2834,11 +2844,8 @@ unsafe extern "system" fn bindings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     return 0;
                 }
             }
-            WM_COMMAND
-                if w & 0xffff == BIND_INTERVAL_EDIT as usize
-                    && (w >> 16) == EN_KILLFOCUS as usize =>
-            {
-                apply_interval(hwnd, true);
+            WM_HSCROLL if l == GetDlgItem(hwnd, BIND_INTERVAL_SLIDER) as isize => {
+                apply_interval_slider(hwnd);
                 return 0;
             }
             WM_COMMAND if w & 0xffff == BIND_RESET as usize && (w >> 16) == BN_CLICKED as usize => {
@@ -2846,12 +2853,10 @@ unsafe extern "system" fn bindings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                 return 0;
             }
             WM_COMMAND if w & 0xffff == BIND_CLOSE as usize && (w >> 16) == BN_CLICKED as usize => {
-                apply_interval(hwnd, false);
                 DestroyWindow(hwnd);
                 return 0;
             }
             WM_CLOSE => {
-                apply_interval(hwnd, false);
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -4413,15 +4418,23 @@ fn check_bindings_window() -> Result<(), String> {
             {
                 return Err("Mouse bindings dropdowns do not list every choice".into());
             }
+            let window_slider = GetDlgItem(hwnd, BIND_INTERVAL_SLIDER);
             let length = GetWindowTextW(
-                GetDlgItem(hwnd, BIND_INTERVAL_EDIT),
+                GetDlgItem(hwnd, BIND_INTERVAL_VALUE),
                 title.as_mut_ptr(),
                 title.len() as i32,
             );
-            if String::from_utf16_lossy(&title[..length as usize]) != bindings.interval.to_string()
+            if SendMessageW(window_slider, TBM_GETRANGEMIN, 0, 0) != Bindings::MIN_INTERVAL as isize
+                || SendMessageW(window_slider, TBM_GETRANGEMAX, 0, 0)
+                    != Bindings::MAX_INTERVAL as isize
+                || SendMessageW(window_slider, TBM_GETPOS, 0, 0) != bindings.interval as isize
+                || String::from_utf16_lossy(&title[..length as usize])
+                    != format!("{} {}", bindings.interval, text("ms"))
                 || (IsWindowVisible(GetDlgItem(hwnd, BIND_NOTE)) != 0) != bindings.any_double()
             {
-                return Err("Mouse bindings window lost the interval or the latency note".into());
+                return Err(
+                    "Mouse bindings window lost the window slider or the latency note".into(),
+                );
             }
             // Live language switching re-translates the window without losing selections.
             let original_language = localization::preference();

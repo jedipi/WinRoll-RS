@@ -36,20 +36,19 @@ pub(super) const LANGUAGE: Language = Language {
         ("Shift", "Shift"),
         ("Alt", "Alt"),
         ("Win", "Win"),
-        ("Double-click &interval:", "雙擊間隔(&I)："),
+        (
+            "Double-click &window (max time between clicks):",
+            "雙擊判定時間（兩次點擊的最大間隔）(&W)：",
+        ),
         ("ms", "毫秒"),
         (
-            "A double-click gesture delays the window's reaction to a single click by the interval.",
-            "使用雙擊手勢時，視窗對按一下的回應會延遲一個間隔時間。",
+            "A double-click gesture delays the program's reaction to a single click by this time.",
+            "使用雙擊手勢時，程式對按一下的回應會延遲這段時間。",
         ),
         ("&Reset to defaults", "恢復預設(&R)"),
         (
             "{action} already uses this gesture on {target}.",
             "「{action}」已在{target}上使用此手勢。",
-        ),
-        (
-            "Interval must be between {min} and {max} milliseconds.",
-            "間隔必須在 {min} 到 {max} 毫秒之間。",
         ),
         ("the title bar", "標題列"),
         ("the Close button", "關閉按鈕"),

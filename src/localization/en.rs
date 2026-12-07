@@ -36,20 +36,19 @@ pub(super) const LANGUAGE: Language = Language {
         ("Shift", "Shift"),
         ("Alt", "Alt"),
         ("Win", "Win"),
-        ("Double-click &interval:", "Double-click &interval:"),
+        (
+            "Double-click &window (max time between clicks):",
+            "Double-click &window (max time between clicks):",
+        ),
         ("ms", "ms"),
         (
-            "A double-click gesture delays the window's reaction to a single click by the interval.",
-            "A double-click gesture delays the window's reaction to a single click by the interval.",
+            "A double-click gesture delays the program's reaction to a single click by this time.",
+            "A double-click gesture delays the program's reaction to a single click by this time.",
         ),
         ("&Reset to defaults", "&Reset to defaults"),
         (
             "{action} already uses this gesture on {target}.",
             "{action} already uses this gesture on {target}.",
-        ),
-        (
-            "Interval must be between {min} and {max} milliseconds.",
-            "Interval must be between {min} and {max} milliseconds.",
         ),
         ("the title bar", "the title bar"),
         ("the Close button", "the Close button"),

@@ -122,17 +122,20 @@ the title bar to roll a window up and disable transparency altogether. The windo
 action applies to stays the same: rolling and transparency work on the title bar, Always
 on Top and Send to Back on the Close button, and Minimize to Tray on the Minimize button.
 
-A double-click gesture holds the first click for the **double-click interval** (300 ms by
-default, configurable) so it can tell a double click from a single one. During that time
-the window does not react to the click itself: with a double-click gesture on the title
-bar, the window's own right-click menu appears slightly later than usual. Single-click
-gestures never delay anything. Two actions on the same window part cannot share a
-gesture; WinRoll RS explains the clash and reverts the change. **Reset to defaults**
-restores the table above.
+A double-click gesture holds the first click for the **double-click window** — the maximum
+time allowed between the two clicks — so it can tell a double click from a single one. The
+window defaults to the double-click speed you have set in Windows (Mouse Properties) and can
+be adjusted from 100 to 1000 ms with a slider; the two clicks must both land within it, so
+set it where your own double click fits comfortably. During that time the window does not
+react to the click itself: with a double-click gesture on the title bar, the window's own
+right-click menu appears after the window has elapsed. Single-click gestures never delay
+anything. Two actions on the same window part cannot share a gesture; WinRoll RS explains the
+clash and reverts the change. **Reset to defaults** restores the table above and the Windows
+double-click speed.
 
 Bindings are stored per user under `HKCU\Software\WinRoll RS` (`BindRoll`,
 `BindTransparency`, `BindTopmost`, `BindSendToBack`, `BindMinimizeToTray` and
-`DoubleClickInterval`). The former "Ignore middle mouse button" option has been replaced
+`DoubleClickInterval`, which defaults to the Windows double-click speed). The former "Ignore middle mouse button" option has been replaced
 by the gesture table; its setting is carried over the first time WinRoll RS starts after
 upgrading.
 

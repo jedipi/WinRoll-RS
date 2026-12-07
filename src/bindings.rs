@@ -269,6 +269,7 @@ pub struct Bindings {
 }
 
 impl Bindings {
+    /// Used when the Windows double-click speed is unavailable or out of range.
     pub const DEFAULT_INTERVAL: u32 = 300;
     pub const MIN_INTERVAL: u32 = 100;
     pub const MAX_INTERVAL: u32 = 1000;

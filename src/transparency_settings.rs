@@ -1,7 +1,9 @@
 use crate::bindings::{self, Action, Binding, Bindings, decode_binding, encode_binding};
 use crate::localization::normalize_preference;
 use std::{io, ptr::null_mut};
-use windows_sys::Win32::{Foundation::*, System::Registry::*};
+use windows_sys::Win32::{
+    Foundation::*, System::Registry::*, UI::Input::KeyboardAndMouse::GetDoubleClickTime,
+};
 
 const SETTINGS_KEY: &str = "Software\\WinRoll RS";
 const INTERVAL_NAME: &str = "DoubleClickInterval";
@@ -68,6 +70,14 @@ pub fn save_bindings(bindings: &Bindings) -> io::Result<()> {
     save_bindings_to(SETTINGS_KEY, bindings)
 }
 
+/// The window to assume when none is configured: the double-click speed the user set
+/// in Windows (Mouse Properties), kept inside the slider's range.
+pub fn system_interval() -> u32 {
+    // SAFETY: this query has no pointer arguments or side effects.
+    let system = unsafe { GetDoubleClickTime() };
+    bindings::validate_interval(system).unwrap_or(Bindings::DEFAULT_INTERVAL)
+}
+
 pub fn save_interval(ms: u32) -> io::Result<()> {
     if bindings::validate_interval(ms).is_none() {
         return Err(io::Error::new(
@@ -108,7 +118,7 @@ fn load_bindings_from(key: &str) -> io::Result<Bindings> {
         save_bindings_to(key, &bindings)?;
     }
     if bindings.conflicts().is_empty() {
-        let saved = load_dword(key, INTERVAL_NAME, Bindings::DEFAULT_INTERVAL)?;
+        let saved = load_dword(key, INTERVAL_NAME, system_interval())?;
         bindings.interval = bindings::validate_interval(saved).ok_or_else(|| {
             invalid_data("Saved double-click interval must be between 100 and 1000 milliseconds.")
         })?;
@@ -296,14 +306,17 @@ fn transparency_setting_round_trip() {
                 io::ErrorKind::InvalidData
             );
         }
-        // A gesture table that was never saved falls back to the defaults.
+        // A gesture table that was never saved falls back to the defaults, with the
+        // window taken from the Windows double-click speed.
         save_dword(&key, "IgnoreMiddleMouseButton", 0)?;
-        assert_eq!(load_bindings_from(&key)?, Bindings::defaults());
+        let mut defaults = Bindings::defaults();
+        defaults.interval = system_interval();
+        assert_eq!(load_bindings_from(&key)?, defaults);
         assert_eq!(load_dword_opt(&key, "BindRoll")?, None);
         // ...unless the retired "ignore middle mouse button" option was on, in which
         // case its effect is inherited once and persisted as disabled gestures.
         let legacy = {
-            let mut legacy = Bindings::defaults();
+            let mut legacy = defaults;
             legacy.disable_middle_actions();
             legacy
         };
@@ -322,10 +335,7 @@ fn transparency_setting_round_trip() {
         table.set(Action::Roll, Some(custom));
         table.interval = 450;
         save_bindings_to(&key, &table)?;
-        assert_eq!(
-            load_bindings_from(&key)?.interval,
-            Bindings::DEFAULT_INTERVAL
-        );
+        assert_eq!(load_bindings_from(&key)?.interval, system_interval());
         save_dword(&key, "DoubleClickInterval", table.interval)?;
         assert_eq!(load_bindings_from(&key)?, table);
         save_dword(&key, "DoubleClickInterval", Bindings::MAX_INTERVAL)?;
