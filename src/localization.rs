@@ -122,3 +122,45 @@ fn language_mapping_and_catalog() {
         (1, 2, 3)
     );
 }
+
+/// Every string the mouse bindings window can show must be translated; the English
+/// catalog is checked because the test above already pins the others to its key set.
+#[cfg(test)]
+#[test]
+fn mouse_binding_labels_are_translated() {
+    use crate::bindings::{Action, Button, Click, Modifier};
+    let mut keys = vec![
+        "&Mouse bindings...",
+        "WinRoll RS - Mouse bindings",
+        "Action",
+        "Button",
+        "Click",
+        "Modifier",
+        "Double-click &interval:",
+        "ms",
+        "A double-click gesture delays the window's reaction to a single click by the interval.",
+        "&Reset to defaults",
+        "{action} already uses this gesture on {target}.",
+        "Interval must be between {min} and {max} milliseconds.",
+        "Saved mouse binding is not a valid gesture.",
+        "Saved mouse bindings conflict: two actions share a gesture on the same window part.",
+        // These two quote the interval range; keep them in step with Bindings.
+        "Saved double-click interval must be between 100 and 1000 milliseconds.",
+        "Double-click interval must be between 100 and 1000 milliseconds.",
+    ];
+    keys.push(Button::DISABLED_LABEL);
+    keys.extend(Button::ALL.into_iter().map(Button::label_key));
+    keys.extend(Click::ALL.into_iter().map(Click::label_key));
+    keys.extend(Modifier::ALL.into_iter().map(Modifier::label_key));
+    keys.extend(
+        Action::ALL
+            .into_iter()
+            .flat_map(|action| [action.label_key(), action.target().label_key()]),
+    );
+    for key in keys {
+        assert!(
+            en::LANGUAGE.messages.iter().any(|(entry, _)| *entry == key),
+            "missing English translation key: {key}"
+        );
+    }
+}

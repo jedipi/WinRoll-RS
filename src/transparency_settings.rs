@@ -1,8 +1,14 @@
+use crate::bindings::{self, Action, Binding, Bindings, decode_binding, encode_binding};
 use crate::localization::normalize_preference;
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{Foundation::*, System::Registry::*};
 
 const SETTINGS_KEY: &str = "Software\\WinRoll RS";
+const INTERVAL_NAME: &str = "DoubleClickInterval";
+
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
 
 pub fn load() -> io::Result<u32> {
     load_from(SETTINGS_KEY)
@@ -24,10 +30,6 @@ fn load_language_from(key: &str) -> io::Result<u32> {
     Ok(normalize_preference(load_dword(key, "Language", 0)?))
 }
 
-pub fn load_ignore_middle() -> io::Result<bool> {
-    load_ignore_middle_from(SETTINGS_KEY)
-}
-
 pub fn load_sound_enabled() -> io::Result<bool> {
     load_sound_enabled_from(SETTINGS_KEY)
 }
@@ -47,8 +49,75 @@ fn load_sound_enabled_from(key: &str) -> io::Result<bool> {
     }
 }
 
-pub fn save_ignore_middle(ignore: bool) -> io::Result<()> {
-    save_dword(SETTINGS_KEY, "IgnoreMiddleMouseButton", u32::from(ignore))
+/// Loads the gesture table. Defaults apply to actions that were never configured; a
+/// table that was never configured at all inherits the legacy "ignore middle mouse
+/// button" option, which the gesture table replaces.
+pub fn load_bindings() -> io::Result<Bindings> {
+    load_bindings_from(SETTINGS_KEY)
+}
+
+pub fn save_binding(action: Action, binding: Binding) -> io::Result<()> {
+    save_dword(
+        SETTINGS_KEY,
+        action.registry_name(),
+        encode_binding(binding),
+    )
+}
+
+pub fn save_bindings(bindings: &Bindings) -> io::Result<()> {
+    save_bindings_to(SETTINGS_KEY, bindings)
+}
+
+pub fn save_interval(ms: u32) -> io::Result<()> {
+    if bindings::validate_interval(ms).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Double-click interval must be between 100 and 1000 milliseconds.",
+        ));
+    }
+    save_dword(SETTINGS_KEY, INTERVAL_NAME, ms)
+}
+
+fn save_bindings_to(key: &str, bindings: &Bindings) -> io::Result<()> {
+    for action in Action::ALL {
+        save_dword(
+            key,
+            action.registry_name(),
+            encode_binding(bindings.get(action)),
+        )?;
+    }
+    Ok(())
+}
+
+fn load_bindings_from(key: &str) -> io::Result<Bindings> {
+    let mut bindings = Bindings::defaults();
+    let mut configured = false;
+    for action in Action::ALL {
+        if let Some(value) = load_dword_opt(key, action.registry_name())? {
+            configured = true;
+            bindings.set(
+                action,
+                decode_binding(value)
+                    .ok_or_else(|| invalid_data("Saved mouse binding is not a valid gesture."))?,
+            );
+        }
+    }
+    // Persist the inherited table so the retired option is read exactly once.
+    if !configured && load_ignore_middle_from(key)? {
+        bindings.disable_middle_actions();
+        save_bindings_to(key, &bindings)?;
+    }
+    if bindings.conflicts().is_empty() {
+        let saved = load_dword(key, INTERVAL_NAME, Bindings::DEFAULT_INTERVAL)?;
+        bindings.interval = bindings::validate_interval(saved).ok_or_else(|| {
+            invalid_data("Saved double-click interval must be between 100 and 1000 milliseconds.")
+        })?;
+        Ok(bindings)
+    } else {
+        Err(invalid_data(
+            "Saved mouse bindings conflict: two actions share a gesture on the same window part.",
+        ))
+    }
 }
 
 pub fn load_minimize_as_menu() -> io::Result<bool> {
@@ -71,6 +140,8 @@ fn load_minimize_as_menu_from(key: &str) -> io::Result<bool> {
 }
 
 fn load_ignore_middle_from(key: &str) -> io::Result<bool> {
+    // The option itself was replaced by the gesture table; it is read once so a user
+    // who relied on it keeps its effect (see load_bindings_from).
     match load_dword(key, "IgnoreMiddleMouseButton", 0)? {
         0 => Ok(false),
         1 => Ok(true),
@@ -94,6 +165,12 @@ fn load_from(key: &str) -> io::Result<u32> {
 }
 
 fn load_dword(key: &str, name: &str, default: u32) -> io::Result<u32> {
+    Ok(load_dword_opt(key, name)?.unwrap_or(default))
+}
+
+/// `Ok(None)` when the value does not exist, which lets callers tell a never-configured
+/// setting apart from one that was saved as zero.
+fn load_dword_opt(key: &str, name: &str) -> io::Result<Option<u32>> {
     let key: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let mut value = 0u32;
@@ -111,8 +188,8 @@ fn load_dword(key: &str, name: &str, default: u32) -> io::Result<u32> {
         )
     };
     match status {
-        ERROR_FILE_NOT_FOUND => Ok(default),
-        ERROR_SUCCESS => Ok(value),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        ERROR_SUCCESS => Ok(Some(value)),
         _ => Err(io::Error::from_raw_os_error(status as i32)),
     }
 }
@@ -219,6 +296,81 @@ fn transparency_setting_round_trip() {
                 io::ErrorKind::InvalidData
             );
         }
+        // A gesture table that was never saved falls back to the defaults.
+        save_dword(&key, "IgnoreMiddleMouseButton", 0)?;
+        assert_eq!(load_bindings_from(&key)?, Bindings::defaults());
+        assert_eq!(load_dword_opt(&key, "BindRoll")?, None);
+        // ...unless the retired "ignore middle mouse button" option was on, in which
+        // case its effect is inherited once and persisted as disabled gestures.
+        let legacy = {
+            let mut legacy = Bindings::defaults();
+            legacy.disable_middle_actions();
+            legacy
+        };
+        save_dword(&key, "IgnoreMiddleMouseButton", 1)?;
+        assert_eq!(load_bindings_from(&key)?, legacy);
+        assert_eq!(load_dword_opt(&key, "BindTransparency")?, Some(0));
+        save_dword(&key, "IgnoreMiddleMouseButton", 0)?;
+        assert_eq!(load_bindings_from(&key)?, legacy);
+        // Every gesture round-trips, and unconfigured actions keep their defaults.
+        let custom = bindings::Gesture {
+            button: bindings::Button::Back,
+            click: bindings::Click::Double,
+            modifier: bindings::Modifier::Ctrl,
+        };
+        let mut table = legacy;
+        table.set(Action::Roll, Some(custom));
+        table.interval = 450;
+        save_bindings_to(&key, &table)?;
+        assert_eq!(
+            load_bindings_from(&key)?.interval,
+            Bindings::DEFAULT_INTERVAL
+        );
+        save_dword(&key, "DoubleClickInterval", table.interval)?;
+        assert_eq!(load_bindings_from(&key)?, table);
+        save_dword(&key, "DoubleClickInterval", Bindings::MAX_INTERVAL)?;
+        assert_eq!(load_bindings_from(&key)?.interval, Bindings::MAX_INTERVAL);
+        save_dword(&key, "DoubleClickInterval", Bindings::MIN_INTERVAL)?;
+        assert_eq!(load_bindings_from(&key)?.interval, Bindings::MIN_INTERVAL);
+        // Corrupted encodings, colliding gestures and out-of-range intervals are
+        // reported instead of silently replaced.
+        assert_eq!(
+            save_interval(Bindings::MIN_INTERVAL - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            save_interval(Bindings::MAX_INTERVAL + 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        save_dword(&key, "BindRoll", 3)?;
+        assert_eq!(
+            load_bindings_from(&key).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let shared = bindings::Gesture {
+            button: bindings::Button::Right,
+            click: bindings::Click::Single,
+            modifier: bindings::Modifier::None,
+        };
+        save_dword(&key, "BindRoll", encode_binding(Some(shared)))?;
+        save_dword(&key, "BindTransparency", encode_binding(Some(shared)))?;
+        assert_eq!(
+            load_bindings_from(&key).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        save_dword(&key, "BindTransparency", encode_binding(None))?;
+        table.set(Action::Roll, Some(shared));
+        save_dword(&key, "DoubleClickInterval", 5)?;
+        assert_eq!(
+            load_bindings_from(&key).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        save_dword(&key, "DoubleClickInterval", table.interval)?;
+        assert_eq!(load_bindings_from(&key)?, table);
         for percent in (0..=100).step_by(10) {
             save_to(&key, percent)?;
             assert_eq!(load_from(&key)?, percent);
