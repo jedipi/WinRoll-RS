@@ -76,14 +76,19 @@ const WINDOW_TRAY_CALLBACK: u32 = WM_APP + 4;
 const MINIMIZED_MENU_FIRST: u32 = 0x10000;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const ALT_TAP_TAG: usize = 0x0057_494e_414c_5421;
-// Marks clicks replayed by WinRoll RS so the hook lets its own input through.
-const REPLAY_TAG: usize = 0x0057_494e_5250_4c59;
+// Marks clicks replayed by WinRoll RS so the hook lets its own input through. Windows
+// carries a mouse event's extra information as 32 bits (MOUSEINPUTDATA.ulExtraInformation
+// is a ULONG) and only zero-extends it for MSLLHOOKSTRUCT, so the tag must fit in one.
+const REPLAY_TAG: u32 = 0x5250_4c59;
 // One bit per Button: the release of a swallowed press must be swallowed as well.
 static SUPPRESS_UP: AtomicU32 = AtomicU32::new(0);
 // A first press held back while a double-click gesture may still complete, and the
 // signal its expiry thread waits on.
 static PENDING_CLICK: Mutex<Option<PendingClick>> = Mutex::new(None);
 static PENDING_CLICK_CHANGED: Condvar = Condvar::new();
+// The replay WinRoll RS sent last, so its echo can be recognized even without its tag.
+static LAST_REPLAY: Mutex<Option<(Button, Instant)>> = Mutex::new(None);
+const REPLAY_ECHO_WINDOW: Duration = Duration::from_millis(50);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
 static DRAG_POSITION: Mutex<Option<DragPosition>> = Mutex::new(None);
@@ -1265,8 +1270,8 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
     unsafe {
         if code == HC_ACTION as i32 {
             let event = &*(data as *const MSLLHOOKSTRUCT);
-            // A replayed click is this program's own input: never swallow it twice.
-            if event.dwExtraInfo == REPLAY_TAG {
+            // A replayed click is this program's own injected input: never swallow it twice.
+            if event.flags & LLMHF_INJECTED != 0 && event.dwExtraInfo as u32 == REPLAY_TAG {
                 return CallNextHookEx(null_mut(), code, message, data);
             }
             if let Some((button, down)) = gesture_button(message as u32, event) {
@@ -1487,6 +1492,17 @@ fn resolve_pending_click(pending: PendingClick) {
 
 /// Re-injects a swallowed press and its release at the current cursor position so the
 /// window still reacts to the click the user made. Tagged so the hook passes it on.
+/// Whether an injected press is the echo of a click WinRoll RS just replayed: the tag
+/// says so when it survives the trip, otherwise an injected press of the same button
+/// within a few milliseconds of a replay can be nothing else.
+fn is_replay_echo(button: Button) -> bool {
+    LAST_REPLAY
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+        .is_some_and(|(replayed, at)| replayed == button && at.elapsed() <= REPLAY_ECHO_WINDOW)
+}
+
 fn replay_click(button: Button) {
     let (down, up, mouse_data) = match button {
         Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
@@ -1511,12 +1527,15 @@ fn replay_click(button: Button) {
                 mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: REPLAY_TAG,
+                dwExtraInfo: REPLAY_TAG as usize,
             },
         },
     });
     // SAFETY: the array is a fully initialized pair of INPUT structures.
     unsafe {
+        if let Ok(mut last) = LAST_REPLAY.lock() {
+            *last = Some((button, Instant::now()));
+        }
         SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
     }
 }
@@ -1533,6 +1552,11 @@ unsafe fn gesture_down(button: Button, event: &MSLLHOOKSTRUCT) -> Option<LRESULT
     let bindings = *BINDINGS.lock().ok()?;
     // Nobody listens to this button: skip the hit test entirely.
     if !bindings.uses(button, modifier) {
+        return None;
+    }
+    // An injected press right after a replay of the same button is that replay coming
+    // back through the hook: let it through instead of holding it again.
+    if event.flags & LLMHF_INJECTED != 0 && is_replay_echo(button) {
         return None;
     }
     let now = Instant::now();
