@@ -4,7 +4,7 @@ use std::{
     mem::size_of,
     ptr::null_mut,
     sync::{
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -78,12 +78,12 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const ALT_TAP_TAG: usize = 0x0057_494e_414c_5421;
 // Marks clicks replayed by WinRoll RS so the hook lets its own input through.
 const REPLAY_TAG: usize = 0x0057_494e_5250_4c59;
-const DOUBLE_CLICK_TIMER: usize = 1;
-static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 // One bit per Button: the release of a swallowed press must be swallowed as well.
 static SUPPRESS_UP: AtomicU32 = AtomicU32::new(0);
-// A first press held back while a double-click gesture may still complete.
+// A first press held back while a double-click gesture may still complete, and the
+// signal its expiry thread waits on.
 static PENDING_CLICK: Mutex<Option<PendingClick>> = Mutex::new(None);
+static PENDING_CLICK_CHANGED: Condvar = Condvar::new();
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
 static DRAG_POSITION: Mutex<Option<DragPosition>> = Mutex::new(None);
@@ -1427,25 +1427,41 @@ fn take_pending_click() -> Option<PendingClick> {
         .and_then(|mut pending| pending.take())
 }
 
-fn arm_double_click_timer(delay: Duration) -> bool {
-    let tray = TRAY_WINDOW.load(Ordering::Relaxed) as HWND;
-    // SAFETY: the tray window belongs to this thread; no callback is used.
-    !tray.is_null()
-        && unsafe {
-            SetTimer(
-                tray,
-                DOUBLE_CLICK_TIMER,
-                delay.as_millis().max(1) as u32,
-                None,
-            )
-        } != 0
+/// Holds a first press until its deadline. A dedicated thread resolves it then: that
+/// must not be the thread owning the mouse hook, because replayed input is routed
+/// through the hook synchronously and would wait for its busy owner to pump messages.
+fn hold_click(pending: PendingClick) {
+    if let Ok(mut held) = PENDING_CLICK.lock() {
+        *held = Some(pending);
+        PENDING_CLICK_CHANGED.notify_one();
+    }
 }
 
-fn cancel_double_click_timer() {
-    let tray = TRAY_WINDOW.load(Ordering::Relaxed) as HWND;
-    if !tray.is_null() {
-        // SAFETY: the tray window belongs to this thread.
-        unsafe { KillTimer(tray, DOUBLE_CLICK_TIMER) };
+/// Resolves held presses once their deadlines pass.
+fn expire_pending_clicks() {
+    let (lock, changed) = (&PENDING_CLICK, &PENDING_CLICK_CHANGED);
+    let mut held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        let Some(deadline) = held.as_ref().map(|pending| pending.deadline) else {
+            held = changed
+                .wait(held)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        };
+        let now = Instant::now();
+        if deadline > now {
+            let (waited, _) = changed
+                .wait_timeout(held, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            held = waited;
+            continue;
+        }
+        let Some(pending) = held.take() else {
+            continue;
+        };
+        drop(held);
+        resolve_pending_click(pending);
+        held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 
@@ -1461,7 +1477,6 @@ fn within_double_click_rect(first: POINT, second: POINT) -> bool {
 /// run the single-click gesture that shares its trigger. While paused every press is
 /// handed back, as no gesture is active.
 fn resolve_pending_click(pending: PendingClick) {
-    cancel_double_click_timer();
     match pending.on_timeout {
         TimeoutAction::Fire(action) if !STOPPING.load(Ordering::Relaxed) => {
             send_command(command_for(action, pending.target));
@@ -1562,7 +1577,6 @@ unsafe fn gesture_down(button: Button, event: &MSLLHOOKSTRUCT) -> Option<LRESULT
     match second {
         Some(pending) => match bindings.resolve(button, modifier, Click::Double, part) {
             Some(action) => {
-                cancel_double_click_timer();
                 send_command(command_for(action, target));
             }
             // No double-click gesture wants this press after all: the first one is
@@ -1575,24 +1589,20 @@ unsafe fn gesture_down(button: Button, event: &MSLLHOOKSTRUCT) -> Option<LRESULT
         },
         None => {
             let interval = Duration::from_millis(bindings.interval as u64);
-            let waits = bindings
+            if bindings
                 .resolve(button, modifier, Click::Double, part)
                 .is_some()
-                && arm_double_click_timer(interval);
-            if waits {
-                if let Ok(mut pending) = PENDING_CLICK.lock() {
-                    *pending = Some(PendingClick {
-                        button,
-                        modifier,
-                        point: event.pt,
-                        target,
-                        deadline: Instant::now() + interval,
-                        on_timeout: single.map_or(TimeoutAction::Replay, TimeoutAction::Fire),
-                    });
-                }
+            {
+                hold_click(PendingClick {
+                    button,
+                    modifier,
+                    point: event.pt,
+                    target,
+                    deadline: Instant::now() + interval,
+                    on_timeout: single.map_or(TimeoutAction::Replay, TimeoutAction::Fire),
+                });
             } else {
-                // Nothing to wait for, or no timer to wait with: run the gesture now.
-                cancel_double_click_timer();
+                // Nothing to wait for: run the single-click gesture now, if any.
                 let action = single?;
                 send_command(command_for(action, target));
             }
@@ -3016,20 +3026,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 tray_icon(hwnd, NIM_MODIFY);
                 return 0;
             }
-            WM_TIMER if w == DOUBLE_CLICK_TIMER => {
-                // A first press waiting for a double click has run out of time — unless
-                // the timer fired slightly early, in which case it waits out the rest.
-                if let Some(pending) = take_pending_click() {
-                    let remaining = pending.deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        resolve_pending_click(pending);
-                    } else {
-                        *PENDING_CLICK.lock().unwrap() = Some(pending);
-                        arm_double_click_timer(remaining + Duration::from_millis(1));
-                    }
-                }
-                return 0;
-            }
             WM_CLOSE => {
                 request_control(EXIT);
                 return 0;
@@ -3108,6 +3104,8 @@ pub fn run() -> Result<(), String> {
     }
     let (sender, receiver) = mpsc::sync_channel(8);
     COMMANDS.set(sender).map_err(|_| "Already initialized")?;
+    // Held presses expire off the hook's thread (see hold_click).
+    thread::spawn(expire_pending_clicks);
     let tray = unsafe {
         let class = WNDCLASSW {
             lpfnWndProc: Some(tray_proc),
@@ -3157,7 +3155,6 @@ pub fn run() -> Result<(), String> {
         return Err("Cannot install mouse hook".into());
     }
     let tray_key = tray as isize;
-    TRAY_WINDOW.store(tray_key, Ordering::Relaxed);
     manager.tray_owner = tray_key;
     let worker = thread::spawn(move || {
         loop {
