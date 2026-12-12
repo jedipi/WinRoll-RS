@@ -4,7 +4,7 @@ use std::{
     mem::size_of,
     ptr::null_mut,
     sync::{
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -21,20 +21,23 @@ use windows_sys::{
             Controls::*,
             HiDpi::*,
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-                SendInput, SetFocus, VK_CONTROL, VK_F8, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-                keybd_event,
+                EnableWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+                IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_MIDDLEDOWN,
+                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+                MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, SetFocus, VK_CONTROL,
+                VK_F8, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, keybd_event,
             },
             Shell::*,
             WindowsAndMessaging::*,
         },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
 mod caption_clip;
 mod tray_windows;
 
+use crate::bindings::{self, Action, Binding, Bindings, Button, Click, Gesture, Modifier};
 use crate::localization::{self, text};
 
 fn wide_text(english: &str) -> Vec<u16> {
@@ -50,8 +53,9 @@ static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 static TRAY_ICONS: OnceLock<Option<(isize, isize)>> = OnceLock::new();
 static ABOUT_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static OPTIONS_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static BINDINGS_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TRANSPARENCY: AtomicU32 = AtomicU32::new(50);
-static IGNORE_MIDDLE: AtomicBool = AtomicBool::new(false);
+static BINDINGS: Mutex<Bindings> = Mutex::new(Bindings::defaults());
 static MINIMIZE_AS_MENU: AtomicBool = AtomicBool::new(false);
 static MINIMIZED_WINDOWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static RESTORE_TRAY_REQUESTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -72,8 +76,19 @@ const WINDOW_TRAY_CALLBACK: u32 = WM_APP + 4;
 const MINIMIZED_MENU_FIRST: u32 = 0x10000;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const ALT_TAP_TAG: usize = 0x0057_494e_414c_5421;
-static SUPPRESS_UP: AtomicBool = AtomicBool::new(false);
-static SUPPRESS_MIDDLE_UP: AtomicBool = AtomicBool::new(false);
+// Marks clicks replayed by WinRoll RS so the hook lets its own input through. Windows
+// carries a mouse event's extra information as 32 bits (MOUSEINPUTDATA.ulExtraInformation
+// is a ULONG) and only zero-extends it for MSLLHOOKSTRUCT, so the tag must fit in one.
+const REPLAY_TAG: u32 = 0x5250_4c59;
+// One bit per Button: the release of a swallowed press must be swallowed as well.
+static SUPPRESS_UP: AtomicU32 = AtomicU32::new(0);
+// A first press held back while a double-click gesture may still complete, and the
+// signal its expiry thread waits on.
+static PENDING_CLICK: Mutex<Option<PendingClick>> = Mutex::new(None);
+static PENDING_CLICK_CHANGED: Condvar = Condvar::new();
+// The replay WinRoll RS sent last, so its echo can be recognized even without its tag.
+static LAST_REPLAY: Mutex<Option<(Button, Instant)>> = Mutex::new(None);
+const REPLAY_ECHO_WINDOW: Duration = Duration::from_millis(50);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
 static DRAG_POSITION: Mutex<Option<DragPosition>> = Mutex::new(None);
@@ -97,8 +112,7 @@ struct Target {
     rect: RECT,
 }
 enum Command {
-    ProbeRight(POINT, SyncSender<Option<(Target, u32)>>),
-    ProbeMiddle(POINT, SyncSender<Option<(Target, u32)>>),
+    Probe(POINT, SyncSender<Option<(Target, u32)>>),
     ProbeRolled(POINT, SyncSender<Option<Target>>),
     FocusRolled(isize, Instant),
     Toggle(Target),
@@ -106,6 +120,21 @@ enum Command {
     ToggleTransparency(Target),
     SendToBack(Target),
     MinimizeToTray(Target),
+}
+// A press swallowed while a double-click gesture may still complete.
+struct PendingClick {
+    button: Button,
+    modifier: Modifier,
+    point: POINT,
+    target: Target,
+    deadline: Instant,
+    on_timeout: TimeoutAction,
+}
+enum TimeoutAction {
+    // Hand the press back to the window so its normal reaction still happens.
+    Replay,
+    // A single-click gesture shares this trigger: run it once no double click follows.
+    Fire(Action),
 }
 struct Drag {
     target: Target,
@@ -1240,13 +1269,27 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
     // SAFETY: for HC_ACTION Windows supplies a valid MSLLHOOKSTRUCT during this callback.
     unsafe {
         if code == HC_ACTION as i32 {
-            if message as u32 == WM_RBUTTONUP && SUPPRESS_UP.swap(false, Ordering::Relaxed) {
-                return 1;
-            }
-            if message as u32 == WM_MBUTTONUP && SUPPRESS_MIDDLE_UP.swap(false, Ordering::Relaxed) {
-                return 1;
-            }
             let event = &*(data as *const MSLLHOOKSTRUCT);
+            // A replayed click is this program's own injected input: never swallow it twice.
+            if event.flags & LLMHF_INJECTED != 0 && event.dwExtraInfo as u32 == REPLAY_TAG {
+                return CallNextHookEx(null_mut(), code, message, data);
+            }
+            if let Some((button, down)) = gesture_button(message as u32, event) {
+                // A swallowed press owns its release too, so a window never sees half a click.
+                if !down
+                    && SUPPRESS_UP.fetch_and(!button.suppress_bit(), Ordering::Relaxed)
+                        & button.suppress_bit()
+                        != 0
+                {
+                    return 1;
+                }
+                if down
+                    && event.flags & LLMHF_LOWER_IL_INJECTED == 0
+                    && let Some(result) = gesture_down(button, event)
+                {
+                    return result;
+                }
+            }
             if matches!(message as u32, WM_MOUSEMOVE | WM_LBUTTONUP)
                 && let Ok(mut active) = DRAG.lock()
                 && let Some(drag) = active.as_mut()
@@ -1311,49 +1354,287 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
                     *active = None;
                 }
             }
-            if matches!(message as u32, WM_RBUTTONDOWN | WM_MBUTTONDOWN)
-                && (message as u32 != WM_MBUTTONDOWN || !IGNORE_MIDDLE.load(Ordering::Relaxed))
-                && event.flags & LLMHF_LOWER_IL_INJECTED == 0
-                && !STOPPING.load(Ordering::Relaxed)
-            {
-                let (reply, receive) = mpsc::sync_channel(1);
-                if let Some(sender) = COMMANDS.get() {
-                    // A timed-out probe cannot change a window: only the subsequent command can.
-                    let middle = message as u32 == WM_MBUTTONDOWN;
-                    let probe = if middle {
-                        Command::ProbeMiddle(event.pt, reply)
-                    } else {
-                        Command::ProbeRight(event.pt, reply)
-                    };
-                    if sender.try_send(probe).is_ok()
-                        && let Ok(Some((target, hit))) =
-                            receive.recv_timeout(Duration::from_millis(40))
-                        && sender
-                            .try_send(if middle && hit == HTMINBUTTON {
-                                Command::MinimizeToTray(target)
-                            } else if middle && hit == HTCAPTION {
-                                Command::ToggleTransparency(target)
-                            } else if middle {
-                                Command::ToggleTopmost(target)
-                            } else if hit == HTCLOSE {
-                                Command::SendToBack(target)
-                            } else {
-                                Command::Toggle(target)
-                            })
-                            .is_ok()
-                    {
-                        if middle {
-                            SUPPRESS_MIDDLE_UP.store(true, Ordering::Relaxed);
-                        } else {
-                            SUPPRESS_UP.store(true, Ordering::Relaxed);
-                        }
-                        return 1;
-                    }
-                }
-            }
         }
         CallNextHookEx(null_mut(), code, message, data)
     }
+}
+
+/// The gesture-capable button a hook message concerns. The left button never triggers
+/// gestures: it belongs to dragging and focusing.
+fn gesture_button(message: u32, event: &MSLLHOOKSTRUCT) -> Option<(Button, bool)> {
+    let down = match message {
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => true,
+        WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => false,
+        _ => return None,
+    };
+    let button = match message {
+        WM_RBUTTONDOWN | WM_RBUTTONUP => Button::Right,
+        WM_MBUTTONDOWN | WM_MBUTTONUP => Button::Middle,
+        // Extra-button messages name the button in the high word of mouseData.
+        _ => match (event.mouseData >> 16) as u16 {
+            XBUTTON1 => Button::Back,
+            XBUTTON2 => Button::Forward,
+            _ => return None,
+        },
+    };
+    Some((button, down))
+}
+
+/// The one modifier key held right now. Chords are nobody's gesture.
+fn pressed_modifier() -> Option<Modifier> {
+    // SAFETY: key state queries have no side effects.
+    let pressed = |key: u16| unsafe { GetAsyncKeyState(key as i32) < 0 };
+    match (
+        pressed(VK_CONTROL),
+        pressed(VK_SHIFT),
+        pressed(VK_MENU),
+        pressed(VK_LWIN) || pressed(VK_RWIN),
+    ) {
+        (false, false, false, false) => Some(Modifier::None),
+        (true, false, false, false) => Some(Modifier::Ctrl),
+        (false, true, false, false) => Some(Modifier::Shift),
+        (false, false, true, false) => Some(Modifier::Alt),
+        (false, false, false, true) => Some(Modifier::Win),
+        _ => None,
+    }
+}
+
+/// The window part a recognized hit-test result lands on.
+fn gesture_part(hit: u32) -> Option<bindings::Target> {
+    match hit {
+        HTCAPTION => Some(bindings::Target::Caption),
+        HTCLOSE => Some(bindings::Target::Close),
+        HTMINBUTTON => Some(bindings::Target::Minimize),
+        _ => None,
+    }
+}
+
+fn command_for(action: Action, target: Target) -> Command {
+    match action {
+        Action::Roll => Command::Toggle(target),
+        Action::Transparency => Command::ToggleTransparency(target),
+        Action::Topmost => Command::ToggleTopmost(target),
+        Action::SendToBack => Command::SendToBack(target),
+        Action::MinimizeToTray => Command::MinimizeToTray(target),
+    }
+}
+
+fn send_command(command: Command) -> bool {
+    COMMANDS
+        .get()
+        .is_some_and(|sender| sender.try_send(command).is_ok())
+}
+
+fn take_pending_click() -> Option<PendingClick> {
+    PENDING_CLICK
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take())
+}
+
+/// Holds a first press until its deadline. A dedicated thread resolves it then: that
+/// must not be the thread owning the mouse hook, because replayed input is routed
+/// through the hook synchronously and would wait for its busy owner to pump messages.
+fn hold_click(pending: PendingClick) {
+    if let Ok(mut held) = PENDING_CLICK.lock() {
+        *held = Some(pending);
+        PENDING_CLICK_CHANGED.notify_one();
+    }
+}
+
+/// Resolves held presses once their deadlines pass.
+fn expire_pending_clicks() {
+    let (lock, changed) = (&PENDING_CLICK, &PENDING_CLICK_CHANGED);
+    let mut held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        let Some(deadline) = held.as_ref().map(|pending| pending.deadline) else {
+            held = changed
+                .wait(held)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        };
+        let now = Instant::now();
+        if deadline > now {
+            let (waited, _) = changed
+                .wait_timeout(held, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            held = waited;
+            continue;
+        }
+        let Some(pending) = held.take() else {
+            continue;
+        };
+        drop(held);
+        resolve_pending_click(pending);
+        held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+fn within_double_click_rect(first: POINT, second: POINT) -> bool {
+    // SAFETY: system metric queries have no side effects.
+    unsafe {
+        first.x.abs_diff(second.x) * 2 <= GetSystemMetrics(SM_CXDOUBLECLK).max(1) as u32
+            && first.y.abs_diff(second.y) * 2 <= GetSystemMetrics(SM_CYDOUBLECLK).max(1) as u32
+    }
+}
+
+/// Ends a held press that no second press completed: hand it back to the window, or
+/// run the single-click gesture that shares its trigger. While paused every press is
+/// handed back, as no gesture is active.
+fn resolve_pending_click(pending: PendingClick) {
+    match pending.on_timeout {
+        TimeoutAction::Fire(action) if !STOPPING.load(Ordering::Relaxed) => {
+            send_command(command_for(action, pending.target));
+        }
+        _ => replay_click(pending.button),
+    }
+}
+
+/// Re-injects a swallowed press and its release at the current cursor position so the
+/// window still reacts to the click the user made. Tagged so the hook passes it on.
+/// Whether an injected press is the echo of a click WinRoll RS just replayed: the tag
+/// says so when it survives the trip, otherwise an injected press of the same button
+/// within a few milliseconds of a replay can be nothing else.
+fn is_replay_echo(button: Button) -> bool {
+    LAST_REPLAY
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+        .is_some_and(|(replayed, at)| replayed == button && at.elapsed() <= REPLAY_ECHO_WINDOW)
+}
+
+fn replay_click(button: Button) {
+    let (down, up, mouse_data) = match button {
+        Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        Button::Back => (
+            MOUSEEVENTF_XDOWN,
+            MOUSEEVENTF_XUP,
+            u32::from(XBUTTON1) << 16,
+        ),
+        Button::Forward => (
+            MOUSEEVENTF_XDOWN,
+            MOUSEEVENTF_XUP,
+            u32::from(XBUTTON2) << 16,
+        ),
+    };
+    let inputs = [down, up].map(|flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: REPLAY_TAG as usize,
+            },
+        },
+    });
+    // SAFETY: the array is a fully initialized pair of INPUT structures.
+    unsafe {
+        if let Ok(mut last) = LAST_REPLAY.lock() {
+            *last = Some((button, Instant::now()));
+        }
+        SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
+/// Runs the gesture table for a press of a gesture-capable button. `Some(1)` swallows
+/// the press; `None` lets Windows deliver it untouched. Single-click gestures fire at
+/// once; when a double-click gesture listens to the same trigger the press is held for
+/// the configured interval instead, so the window's own reaction is delayed by it.
+unsafe fn gesture_down(button: Button, event: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
+    if STOPPING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let modifier = pressed_modifier()?;
+    let bindings = *BINDINGS.lock().ok()?;
+    // Nobody listens to this button: skip the hit test entirely.
+    if !bindings.uses(button, modifier) {
+        return None;
+    }
+    // An injected press right after a replay of the same button is that replay coming
+    // back through the hook: let it through instead of holding it again.
+    if event.flags & LLMHF_INJECTED != 0 && is_replay_echo(button) {
+        return None;
+    }
+    let now = Instant::now();
+    // A second press of the same trigger inside the interval and the system double-click
+    // rectangle completes a double click. Any other pending press has waited long enough
+    // and is resolved now.
+    let pending = take_pending_click();
+    let (second, stale) = match pending {
+        Some(pending)
+            if pending.button == button
+                && pending.modifier == modifier
+                && now <= pending.deadline
+                && within_double_click_rect(pending.point, event.pt) =>
+        {
+            (Some(pending), None)
+        }
+        _ => (None, pending),
+    };
+    if let Some(stale) = stale {
+        resolve_pending_click(stale);
+    }
+    let (reply, receive) = mpsc::sync_channel(1);
+    // A timed-out probe cannot change a window: only the subsequent command can.
+    let hit = send_command(Command::Probe(event.pt, reply))
+        .then(|| {
+            receive
+                .recv_timeout(Duration::from_millis(40))
+                .ok()
+                .flatten()
+        })
+        .flatten();
+    let (part, target) = match hit.and_then(|(target, hit)| Some((gesture_part(hit)?, target))) {
+        Some(found) => found,
+        None => {
+            if let Some(pending) = second {
+                resolve_pending_click(pending);
+            }
+            return None;
+        }
+    };
+    let single = bindings.resolve(button, modifier, Click::Single, part);
+    match second {
+        Some(pending) => match bindings.resolve(button, modifier, Click::Double, part) {
+            Some(action) => {
+                send_command(command_for(action, target));
+            }
+            // No double-click gesture wants this press after all: the first one is
+            // resolved and this press acts on its own single-click gesture, if any.
+            None => {
+                resolve_pending_click(pending);
+                let action = single?;
+                send_command(command_for(action, target));
+            }
+        },
+        None => {
+            let interval = Duration::from_millis(bindings.interval as u64);
+            if bindings
+                .resolve(button, modifier, Click::Double, part)
+                .is_some()
+            {
+                hold_click(PendingClick {
+                    button,
+                    modifier,
+                    point: event.pt,
+                    target,
+                    deadline: Instant::now() + interval,
+                    on_timeout: single.map_or(TimeoutAction::Replay, TimeoutAction::Fire),
+                });
+            } else {
+                // Nothing to wait for: run the single-click gesture now, if any.
+                let action = single?;
+                send_command(command_for(action, target));
+            }
+        }
+    }
+    // The press was consumed, so its release must be swallowed as well.
+    SUPPRESS_UP.fetch_or(button.suppress_bit(), Ordering::Relaxed);
+    Some(1)
 }
 
 fn request_control(action: u32) {
@@ -1616,7 +1897,7 @@ fn refresh_options_language(hwnd: HWND) {
         SetWindowTextW(hwnd, wide_text("WinRoll RS - Options").as_ptr());
         for (id, label) in [
             (3, "&Automatically start with Windows"),
-            (7, "&Ignore middle mouse button"),
+            (7, "&Mouse bindings..."),
             (14, "&Sound effects"),
             (10, "As &icon"),
             (11, "As &menu"),
@@ -1645,10 +1926,70 @@ fn apply_language(hwnd: HWND, preference: u32) {
             SetWindowTextW(GetDlgItem(about, 1), wide_text("Close").as_ptr());
             InvalidateRect(about, std::ptr::null(), 1);
         }
+        let bindings = BINDINGS_WINDOW.load(Ordering::Relaxed) as HWND;
+        if !bindings.is_null() {
+            refresh_bindings_language(bindings);
+        }
         let owner = GetWindow(hwnd, GW_OWNER);
         if !owner.is_null() {
             tray_icon(owner, NIM_MODIFY);
         }
+    }
+}
+
+/// Re-translates the Mouse bindings window in place, keeping every dropdown selection.
+fn refresh_bindings_language(hwnd: HWND) {
+    // SAFETY: called on the UI thread; controls remain alive and keep their state.
+    unsafe {
+        SetWindowTextW(hwnd, wide_text("WinRoll RS - Mouse bindings").as_ptr());
+        for (id, label) in [
+            (BIND_HEADER_ACTION, "Action"),
+            (BIND_HEADER_BUTTON, "Button"),
+            (BIND_HEADER_CLICK, "Click"),
+            (BIND_HEADER_MODIFIER, "Modifier"),
+            (
+                BIND_INTERVAL_LABEL,
+                "Double-click &window (max time between clicks):",
+            ),
+            (
+                BIND_NOTE,
+                "A double-click gesture delays the program's reaction to a single click by this time.",
+            ),
+            (BIND_RESET, "&Reset to defaults"),
+            (BIND_CLOSE, "Close"),
+        ] {
+            SetWindowTextW(GetDlgItem(hwnd, id), wide_text(label).as_ptr());
+        }
+        let bindings = *BINDINGS.lock().unwrap();
+        for (row, action) in Action::ALL.into_iter().enumerate() {
+            SetWindowTextW(
+                GetDlgItem(hwnd, BIND_LABELS + row as i32),
+                wide_text(action.label_key()).as_ptr(),
+            );
+            let refill = |id: i32, labels: Vec<&'static str>| {
+                let combo = GetDlgItem(hwnd, id + row as i32);
+                SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+                add_choices(combo, labels.into_iter());
+            };
+            refill(
+                BIND_BUTTONS,
+                std::iter::once(Button::DISABLED_LABEL)
+                    .chain(Button::ALL.into_iter().map(Button::label_key))
+                    .collect(),
+            );
+            refill(
+                BIND_CLICKS,
+                Click::ALL.into_iter().map(Click::label_key).collect(),
+            );
+            refill(
+                BIND_MODIFIERS,
+                Modifier::ALL.into_iter().map(Modifier::label_key).collect(),
+            );
+            // Clearing a dropdown drops its selection; show the gesture again.
+            write_binding_row(hwnd, row, bindings.get(action));
+        }
+        update_interval_value(hwnd);
+        InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
 
@@ -1676,15 +2017,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
                         300,
                         28,
                     ),
-                    (
-                        7,
-                        "&Ignore middle mouse button",
-                        BS_AUTOCHECKBOX,
-                        20,
-                        58,
-                        300,
-                        28,
-                    ),
+                    (7, "&Mouse bindings...", BS_PUSHBUTTON, 20, 58, 300, 28),
                     (
                         10,
                         "As &icon",
@@ -1892,17 +2225,6 @@ unsafe extern "system" fn options_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
                     },
                 );
                 SendMessageW(
-                    GetDlgItem(hwnd, 7),
-                    BM_SETCHECK,
-                    if IGNORE_MIDDLE.load(Ordering::Relaxed) {
-                        BST_CHECKED
-                    } else {
-                        BST_UNCHECKED
-                    } as usize,
-                    0,
-                );
-                let checkbox = GetDlgItem(hwnd, 3);
-                SendMessageW(
                     GetDlgItem(hwnd, 14),
                     BM_SETCHECK,
                     if crate::sound::ENABLED.load(Ordering::Relaxed) {
@@ -1912,6 +2234,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
                     } as usize,
                     0,
                 );
+                let checkbox = GetDlgItem(hwnd, 3);
                 SendMessageW(
                     checkbox,
                     BM_SETCHECK,
@@ -1975,20 +2298,7 @@ unsafe extern "system" fn options_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
                 return 0;
             }
             WM_COMMAND if w & 0xffff == 7 && (w >> 16) == BN_CLICKED as usize => {
-                let checkbox = GetDlgItem(hwnd, 7);
-                let ignore = SendMessageW(checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                match crate::transparency_settings::save_ignore_middle(ignore) {
-                    Ok(()) => IGNORE_MIDDLE.store(ignore, Ordering::Relaxed),
-                    Err(error) => {
-                        SendMessageW(
-                            checkbox,
-                            BM_SETCHECK,
-                            if ignore { BST_UNCHECKED } else { BST_CHECKED } as usize,
-                            0,
-                        );
-                        options_error(hwnd, &error);
-                    }
-                }
+                show_auxiliary(hwnd, Auxiliary::Bindings);
                 return 0;
             }
             WM_COMMAND if w & 0xffff == 14 && (w >> 16) == BN_CLICKED as usize => {
@@ -2046,28 +2356,68 @@ unsafe extern "system" fn options_proc(hwnd: HWND, message: u32, w: WPARAM, l: L
     }
 }
 
-fn show_auxiliary(owner: HWND, options: bool) {
+// Windows reached from the tray menu or the Options window.
+enum Auxiliary {
+    Options,
+    About,
+    Bindings,
+}
+
+fn show_auxiliary(owner: HWND, window: Auxiliary) {
+    type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+    let (cell, class_name, proc, background, title, width, height, focus): (
+        &AtomicIsize,
+        PCWSTR,
+        Proc,
+        SYS_COLOR_INDEX,
+        &str,
+        i32,
+        i32,
+        Option<i32>,
+    ) = match window {
+        Auxiliary::Options => (
+            &OPTIONS_WINDOW,
+            w!("WinRollOptions"),
+            options_proc,
+            COLOR_BTNFACE,
+            "WinRoll RS - Options",
+            340,
+            466,
+            Some(3),
+        ),
+        Auxiliary::About => (
+            &ABOUT_WINDOW,
+            w!("WinRollAbout"),
+            about_proc,
+            COLOR_WINDOW,
+            "About WinRoll RS",
+            320,
+            186,
+            None,
+        ),
+        Auxiliary::Bindings => (
+            &BINDINGS_WINDOW,
+            w!("WinRollBindings"),
+            bindings_proc,
+            COLOR_BTNFACE,
+            "WinRoll RS - Mouse bindings",
+            BINDINGS_WIDTH,
+            BINDINGS_HEIGHT,
+            Some(BIND_BUTTONS),
+        ),
+    };
     unsafe {
-        let window = if options {
-            &OPTIONS_WINDOW
-        } else {
-            &ABOUT_WINDOW
-        };
-        let existing = window.load(Ordering::Relaxed) as HWND;
+        let existing = cell.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() {
             SetForegroundWindow(existing);
             return;
         }
         let class = WNDCLASSW {
-            lpfnWndProc: Some(if options { options_proc } else { about_proc }),
+            lpfnWndProc: Some(proc),
             hInstance: GetModuleHandleW(null_mut()),
-            hbrBackground: GetSysColorBrush(if options { COLOR_BTNFACE } else { COLOR_WINDOW }),
+            hbrBackground: GetSysColorBrush(background),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            lpszClassName: if options {
-                w!("WinRollOptions")
-            } else {
-                w!("WinRollAbout")
-            },
+            lpszClassName: class_name,
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -2087,8 +2437,8 @@ fn show_auxiliary(owner: HWND, options: bool) {
         let mut bounds = RECT {
             left: 0,
             top: 0,
-            right: (if options { 340 } else { 320 }) * dpi as i32 / 96,
-            bottom: (if options { 466 } else { 186 }) * dpi as i32 / 96,
+            right: width * dpi as i32 / 96,
+            bottom: height * dpi as i32 / 96,
         };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         AdjustWindowRectExForDpi(&mut bounds, style, 0, WS_EX_DLGMODALFRAME, dpi);
@@ -2097,12 +2447,7 @@ fn show_auxiliary(owner: HWND, options: bool) {
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class.lpszClassName,
-            wide_text(if options {
-                "WinRoll RS - Options"
-            } else {
-                "About WinRoll RS"
-            })
-            .as_ptr(),
+            wide_text(title).as_ptr(),
             style,
             info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2,
             info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2,
@@ -2114,16 +2459,414 @@ fn show_auxiliary(owner: HWND, options: bool) {
             null_mut(),
         );
         if !hwnd.is_null() {
-            window.store(hwnd as isize, Ordering::Relaxed);
+            cell.store(hwnd as isize, Ordering::Relaxed);
             if let Some(Some((expanded, _))) = TRAY_ICONS.get() {
                 SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, *expanded);
             }
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
-            if options {
-                SetFocus(GetDlgItem(hwnd, 3));
+            if let Some(id) = focus {
+                SetFocus(GetDlgItem(hwnd, id));
             }
         }
+    }
+}
+
+// Mouse bindings window. One row per action: a Button dropdown whose first entry is
+// "Disabled", then Click and Modifier dropdowns. Changes apply at once, like Options.
+const BINDINGS_WIDTH: i32 = 380;
+const BINDINGS_HEIGHT: i32 = 348;
+const BIND_HEADER_ACTION: i32 = 20;
+const BIND_HEADER_BUTTON: i32 = 21;
+const BIND_HEADER_CLICK: i32 = 22;
+const BIND_HEADER_MODIFIER: i32 = 23;
+// Followed by one control per action: Action::ALL.len() consecutive IDs each.
+const BIND_LABELS: i32 = 30;
+const BIND_BUTTONS: i32 = 40;
+const BIND_CLICKS: i32 = 50;
+const BIND_MODIFIERS: i32 = 60;
+const BIND_INTERVAL_LABEL: i32 = 70;
+const BIND_INTERVAL_SLIDER: i32 = 71;
+const BIND_INTERVAL_VALUE: i32 = 72;
+const BIND_NOTE: i32 = 73;
+const BIND_RESET: i32 = 74;
+const BIND_CLOSE: i32 = 75;
+
+/// The action row a dropdown belongs to, if `id` is one of the gesture dropdowns.
+fn binding_row(id: usize) -> Option<usize> {
+    let offset = id.checked_sub(BIND_BUTTONS as usize)?;
+    (offset / 10 < 3 && offset % 10 < Action::ALL.len()).then_some(offset % 10)
+}
+
+/// Fills a dropdown with translated entries, in the order the model indexes them.
+fn add_choices(combo: HWND, labels: impl Iterator<Item = &'static str>) {
+    // SAFETY: called on the UI thread for a combo box that outlives the call.
+    unsafe {
+        for label in labels {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide_text(label).as_ptr() as isize);
+        }
+    }
+}
+
+/// Shows `binding` in the dropdowns of a row; a disabled action dims its other choices.
+fn write_binding_row(hwnd: HWND, row: usize, binding: Binding) {
+    let (button, click, modifier) = binding.map_or((0, 0, 0), |gesture| {
+        (
+            gesture.button.index(),
+            gesture.click.index(),
+            gesture.modifier.index(),
+        )
+    });
+    // SAFETY: called on the UI thread; the row's controls exist for the window's life.
+    unsafe {
+        for (id, index) in [
+            (BIND_BUTTONS, button),
+            (BIND_CLICKS, click),
+            (BIND_MODIFIERS, modifier),
+        ] {
+            SendMessageW(GetDlgItem(hwnd, id + row as i32), CB_SETCURSEL, index, 0);
+        }
+        let enabled = binding.is_some() as i32;
+        EnableWindow(GetDlgItem(hwnd, BIND_CLICKS + row as i32), enabled);
+        EnableWindow(GetDlgItem(hwnd, BIND_MODIFIERS + row as i32), enabled);
+    }
+}
+
+/// The gesture a row's dropdowns show; `Some(None)` when the action is disabled.
+fn read_binding_row(hwnd: HWND, row: usize) -> Option<Binding> {
+    // SAFETY: called on the UI thread; the row's controls exist for the window's life.
+    let selected = |id: i32| -> Option<usize> {
+        unsafe { usize::try_from(SendMessageW(GetDlgItem(hwnd, id), CB_GETCURSEL, 0, 0)).ok() }
+    };
+    let button = selected(BIND_BUTTONS + row as i32)?;
+    if button == 0 {
+        return Some(None);
+    }
+    Some(Some(Gesture {
+        button: Button::from_index(button)?,
+        click: Click::from_index(selected(BIND_CLICKS + row as i32)?)?,
+        modifier: Modifier::from_index(selected(BIND_MODIFIERS + row as i32)?)?,
+    }))
+}
+
+/// The latency note is only relevant while some action waits for a double click.
+fn update_bindings_note(hwnd: HWND) {
+    let any_double = BINDINGS.lock().unwrap().any_double();
+    // SAFETY: called on the UI thread; the note control exists for the window's life.
+    unsafe {
+        ShowWindow(
+            GetDlgItem(hwnd, BIND_NOTE),
+            if any_double { SW_SHOW } else { SW_HIDE },
+        );
+    }
+}
+
+fn bindings_error(owner: HWND, message: &str) {
+    let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: owner is a window of this thread or null; both strings are terminated.
+    unsafe {
+        MessageBoxW(
+            owner,
+            text.as_ptr(),
+            wide_text("WinRoll RS - Mouse bindings").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+fn bindings_settings_error(owner: HWND, error: &io::Error) {
+    bindings_error(
+        owner,
+        &text("Cannot access the Windows setting.\n\n{error}")
+            .replace("{error}", text(&error.to_string())),
+    );
+}
+
+/// Applies a changed dropdown immediately, unless it would collide with another action
+/// on the same window part or cannot be saved; then the row reverts and says why.
+fn apply_binding_row(hwnd: HWND, row: usize) {
+    let action = Action::ALL[row];
+    let Some(binding) = read_binding_row(hwnd, row) else {
+        return;
+    };
+    let current = *BINDINGS.lock().unwrap();
+    let mut candidate = current;
+    candidate.set(action, binding);
+    if let Some(other) = candidate.conflict(action) {
+        write_binding_row(hwnd, row, current.get(action));
+        bindings_error(
+            hwnd,
+            &text("{action} already uses this gesture on {target}.")
+                .replace("{action}", text(other.label_key()))
+                .replace("{target}", text(other.target().label_key())),
+        );
+        return;
+    }
+    match crate::transparency_settings::save_binding(action, binding) {
+        Ok(()) => {
+            *BINDINGS.lock().unwrap() = candidate;
+            update_bindings_note(hwnd);
+        }
+        Err(error) => {
+            write_binding_row(hwnd, row, current.get(action));
+            bindings_settings_error(hwnd, &error);
+        }
+    }
+}
+
+/// Shows the window slider's value next to it, e.g. "300 ms".
+fn update_interval_value(hwnd: HWND) {
+    let ms = BINDINGS.lock().unwrap().interval;
+    let value = format!("{} {}", ms, text("ms"));
+    // SAFETY: called on the UI thread; the value label exists for the window's life.
+    unsafe {
+        SetWindowTextW(
+            GetDlgItem(hwnd, BIND_INTERVAL_VALUE),
+            wide_text(&value).as_ptr(),
+        );
+    }
+}
+
+/// Applies the window slider at once; a failed save snaps the slider back.
+fn apply_interval_slider(hwnd: HWND) {
+    // SAFETY: called on the UI thread; the slider exists for the window's life.
+    let (slider, ms) = unsafe {
+        (
+            GetDlgItem(hwnd, BIND_INTERVAL_SLIDER),
+            SendMessageW(GetDlgItem(hwnd, BIND_INTERVAL_SLIDER), TBM_GETPOS, 0, 0) as u32,
+        )
+    };
+    let current = BINDINGS.lock().unwrap().interval;
+    if ms == current {
+        return;
+    }
+    match crate::transparency_settings::save_interval(ms) {
+        Ok(()) => BINDINGS.lock().unwrap().interval = ms,
+        Err(error) => {
+            // SAFETY: called on the UI thread; the slider exists for the window's life.
+            unsafe {
+                SendMessageW(slider, TBM_SETPOS, 1, current as isize);
+            }
+            bindings_settings_error(hwnd, &error);
+        }
+    }
+    update_interval_value(hwnd);
+}
+
+/// Restores the classic gestures and the Windows double-click speed as the window.
+fn reset_bindings(hwnd: HWND) {
+    let mut defaults = Bindings::defaults();
+    defaults.interval = crate::transparency_settings::system_interval();
+    let saved = crate::transparency_settings::save_bindings(&defaults)
+        .and_then(|()| crate::transparency_settings::save_interval(defaults.interval));
+    match saved {
+        Ok(()) => {
+            *BINDINGS.lock().unwrap() = defaults;
+            for (row, action) in Action::ALL.into_iter().enumerate() {
+                write_binding_row(hwnd, row, defaults.get(action));
+            }
+            // SAFETY: called on the UI thread; the slider exists for the window's life.
+            unsafe {
+                SendMessageW(
+                    GetDlgItem(hwnd, BIND_INTERVAL_SLIDER),
+                    TBM_SETPOS,
+                    1,
+                    defaults.interval as isize,
+                );
+            }
+            update_interval_value(hwnd);
+            update_bindings_note(hwnd);
+        }
+        Err(error) => bindings_settings_error(hwnd, &error),
+    }
+}
+
+unsafe extern "system" fn bindings_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: this thread owns the bindings window and its standard child controls.
+    unsafe {
+        match message {
+            WM_CREATE => {
+                let dpi = GetDpiForWindow(hwnd) as i32;
+                let scale = |n| n * dpi / 96;
+                let font = GetStockObject(DEFAULT_GUI_FONT) as usize;
+                // Creates one child control with the dialog font and scaled geometry.
+                let create = |class, label: &str, style, ex_style, id, x, y, width, height| {
+                    let control = CreateWindowExW(
+                        ex_style,
+                        class,
+                        wide_text(label).as_ptr(),
+                        WS_CHILD | WS_VISIBLE | style,
+                        scale(x),
+                        scale(y),
+                        scale(width),
+                        scale(height),
+                        hwnd,
+                        id as HMENU,
+                        GetModuleHandleW(null_mut()),
+                        null_mut(),
+                    );
+                    SendMessageW(control, WM_SETFONT, font, 1);
+                    control
+                };
+                for (id, label, x, y, width, height) in [
+                    (BIND_HEADER_ACTION, "Action", 12, 12, 136, 20),
+                    (BIND_HEADER_BUTTON, "Button", 150, 12, 74, 20),
+                    (BIND_HEADER_CLICK, "Click", 228, 12, 64, 20),
+                    (BIND_HEADER_MODIFIER, "Modifier", 296, 12, 72, 20),
+                    (
+                        BIND_NOTE,
+                        "A double-click gesture delays the program's reaction to a single click by this time.",
+                        12,
+                        258,
+                        356,
+                        36,
+                    ),
+                    (
+                        BIND_INTERVAL_LABEL,
+                        "Double-click &window (max time between clicks):",
+                        12,
+                        200,
+                        356,
+                        20,
+                    ),
+                    (BIND_INTERVAL_VALUE, "", 318, 224, 62, 20),
+                ] {
+                    create(w!("STATIC"), label, 0, 0, id, x, y, width, height);
+                }
+                let bindings = *BINDINGS.lock().unwrap();
+                for (row, action) in Action::ALL.into_iter().enumerate() {
+                    let y = 36 + row as i32 * 32;
+                    create(
+                        w!("STATIC"),
+                        action.label_key(),
+                        0,
+                        0,
+                        BIND_LABELS + row as i32,
+                        12,
+                        y + 3,
+                        136,
+                        20,
+                    );
+                    // The height is the dropped-down list's extent, not the box height.
+                    let dropdown = WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL;
+                    for (id, x, width, height) in [
+                        (BIND_BUTTONS, 150, 74, 200),
+                        (BIND_CLICKS, 228, 64, 120),
+                        (BIND_MODIFIERS, 296, 72, 200),
+                    ] {
+                        create(
+                            w!("COMBOBOX"),
+                            "",
+                            dropdown,
+                            0,
+                            id + row as i32,
+                            x,
+                            y,
+                            width,
+                            height,
+                        );
+                    }
+                    // "Disabled" is the first button choice; the other dropdowns only
+                    // matter once a button is chosen.
+                    add_choices(
+                        GetDlgItem(hwnd, BIND_BUTTONS + row as i32),
+                        std::iter::once(Button::DISABLED_LABEL)
+                            .chain(Button::ALL.into_iter().map(Button::label_key)),
+                    );
+                    add_choices(
+                        GetDlgItem(hwnd, BIND_CLICKS + row as i32),
+                        Click::ALL.into_iter().map(Click::label_key),
+                    );
+                    add_choices(
+                        GetDlgItem(hwnd, BIND_MODIFIERS + row as i32),
+                        Modifier::ALL.into_iter().map(Modifier::label_key),
+                    );
+                    write_binding_row(hwnd, row, bindings.get(action));
+                }
+                // The window slider is a common control, like the transparency slider.
+                let controls = INITCOMMONCONTROLSEX {
+                    dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_BAR_CLASSES,
+                };
+                if InitCommonControlsEx(&controls) == 0 {
+                    return -1;
+                }
+                let slider = create(
+                    TRACKBAR_CLASSW,
+                    "",
+                    WS_TABSTOP | TBS_AUTOTICKS,
+                    0,
+                    BIND_INTERVAL_SLIDER,
+                    12,
+                    220,
+                    300,
+                    30,
+                );
+                SendMessageW(
+                    slider,
+                    TBM_SETRANGE,
+                    1,
+                    ((Bindings::MAX_INTERVAL << 16) | Bindings::MIN_INTERVAL) as isize,
+                );
+                SendMessageW(slider, TBM_SETPAGESIZE, 0, 50);
+                SendMessageW(slider, TBM_SETTICFREQ, 100, 0);
+                SendMessageW(slider, TBM_SETPOS, 1, bindings.interval as isize);
+                update_interval_value(hwnd);
+                create(
+                    w!("BUTTON"),
+                    "&Reset to defaults",
+                    BS_PUSHBUTTON as u32,
+                    0,
+                    BIND_RESET,
+                    12,
+                    304,
+                    130,
+                    28,
+                );
+                create(
+                    w!("BUTTON"),
+                    "Close",
+                    BS_DEFPUSHBUTTON as u32 | WS_GROUP,
+                    0,
+                    BIND_CLOSE,
+                    288,
+                    304,
+                    80,
+                    28,
+                );
+                update_bindings_note(hwnd);
+                SetFocus(GetDlgItem(hwnd, BIND_BUTTONS));
+                return 0;
+            }
+            WM_COMMAND if (w >> 16) == CBN_SELCHANGE as usize => {
+                if let Some(row) = binding_row(w & 0xffff) {
+                    apply_binding_row(hwnd, row);
+                    return 0;
+                }
+            }
+            WM_HSCROLL if l == GetDlgItem(hwnd, BIND_INTERVAL_SLIDER) as isize => {
+                apply_interval_slider(hwnd);
+                return 0;
+            }
+            WM_COMMAND if w & 0xffff == BIND_RESET as usize && (w >> 16) == BN_CLICKED as usize => {
+                reset_bindings(hwnd);
+                return 0;
+            }
+            WM_COMMAND if w & 0xffff == BIND_CLOSE as usize && (w >> 16) == BN_CLICKED as usize => {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            WM_DESTROY => {
+                BINDINGS_WINDOW.store(0, Ordering::Relaxed);
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, message, w, l)
     }
 }
 
@@ -2298,10 +3041,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 tray_icon(hwnd, NIM_SETFOCUS);
                 restore_minimized_selection(action, &minimized);
                 if action == ABOUT {
-                    show_auxiliary(hwnd, false);
+                    show_auxiliary(hwnd, Auxiliary::About);
                 }
                 if action == SETTINGS {
-                    show_auxiliary(hwnd, true);
+                    show_auxiliary(hwnd, Auxiliary::Options);
                 }
                 if matches!(action, ENABLE | PAUSE | UNROLL_ALL | EXIT) {
                     request_control(action);
@@ -2371,10 +3114,8 @@ pub fn run() -> Result<(), String> {
         crate::transparency_settings::load().map_err(|error| error.to_string())?,
         Ordering::Relaxed,
     );
-    IGNORE_MIDDLE.store(
-        crate::transparency_settings::load_ignore_middle().map_err(|error| error.to_string())?,
-        Ordering::Relaxed,
-    );
+    *BINDINGS.lock().unwrap() =
+        crate::transparency_settings::load_bindings().map_err(|error| error.to_string())?;
     MINIMIZE_AS_MENU.store(
         crate::transparency_settings::load_minimize_as_menu().map_err(|error| error.to_string())?,
         Ordering::Relaxed,
@@ -2392,6 +3133,8 @@ pub fn run() -> Result<(), String> {
     }
     let (sender, receiver) = mpsc::sync_channel(8);
     COMMANDS.set(sender).map_err(|_| "Already initialized")?;
+    // Held presses expire off the hook's thread (see hold_click).
+    thread::spawn(expire_pending_clicks);
     let tray = unsafe {
         let class = WNDCLASSW {
             lpfnWndProc: Some(tray_proc),
@@ -2529,12 +3272,12 @@ pub fn run() -> Result<(), String> {
                 50
             };
             match receiver.recv_timeout(Duration::from_millis(wait)) {
-                Ok(Command::ProbeRight(point, reply)) => {
+                Ok(Command::Probe(point, reply)) => {
                     let started = Instant::now();
                     let target = if STOPPING.load(Ordering::Relaxed) {
                         None
                     } else {
-                        manager.probe_hits(point, &[HTCAPTION, HTCLOSE])
+                        manager.probe_hits(point, &[HTCAPTION, HTCLOSE, HTMINBUTTON])
                     };
                     let _ = reply.try_send(target);
                     log(format!(
@@ -2545,14 +3288,6 @@ pub fn run() -> Result<(), String> {
                 }
                 Ok(Command::Toggle(target)) if !STOPPING.load(Ordering::Relaxed) => {
                     manager.toggle(target)
-                }
-                Ok(Command::ProbeMiddle(point, reply)) => {
-                    let target = if STOPPING.load(Ordering::Relaxed) {
-                        None
-                    } else {
-                        manager.probe_hits(point, &[HTCAPTION, HTCLOSE, HTMINBUTTON])
-                    };
-                    let _ = reply.try_send(target);
                 }
                 Ok(Command::ToggleTopmost(target)) if !STOPPING.load(Ordering::Relaxed) => {
                     manager.toggle_topmost(target)
@@ -2604,6 +3339,10 @@ pub fn run() -> Result<(), String> {
         if !options.is_null() {
             DestroyWindow(options);
         }
+        let bindings = BINDINGS_WINDOW.load(Ordering::Relaxed) as HWND;
+        if !bindings.is_null() {
+            DestroyWindow(bindings);
+        }
         if let Some(Some((expanded, rolled))) = TRAY_ICONS.get() {
             DestroyIcon(*expanded as HICON);
             DestroyIcon(*rolled as HICON);
@@ -2630,6 +3369,10 @@ fn pump_until_restored() {
             }
             let about = ABOUT_WINDOW.load(Ordering::Relaxed) as HWND;
             if !about.is_null() && IsDialogMessageW(about, &msg) != 0 {
+                continue;
+            }
+            let bindings = BINDINGS_WINDOW.load(Ordering::Relaxed) as HWND;
+            if !bindings.is_null() && IsDialogMessageW(bindings, &msg) != 0 {
                 continue;
             }
             TranslateMessage(&msg);
@@ -3564,7 +4307,7 @@ static UI_TEST_LOCK: Mutex<()> = Mutex::new(());
 fn about_repository_hyperlink() {
     let _guard = UI_TEST_LOCK.lock().unwrap();
     unsafe {
-        show_auxiliary(null_mut(), false);
+        show_auxiliary(null_mut(), Auxiliary::About);
         let hwnd = ABOUT_WINDOW.load(Ordering::Relaxed) as HWND;
         assert!(!hwnd.is_null(), "Cannot create About window");
         let link = GetDlgItem(hwnd, 2);
@@ -3620,14 +4363,147 @@ fn self_test_options() -> Result<(), String> {
     MINIMIZE_AS_MENU.store(original, Ordering::Relaxed);
     crate::sound::ENABLED.store(original_sound, Ordering::Relaxed);
     localization::set_preference(original_language);
+    result?;
+    let original_bindings = *BINDINGS.lock().unwrap();
+    // The classic table keeps every dropdown enabled, so keyboard order is predictable.
+    *BINDINGS.lock().unwrap() = Bindings::defaults();
+    let result = check_bindings_window();
+    *BINDINGS.lock().unwrap() = original_bindings;
     result
+}
+
+/// Opens the Mouse bindings window and checks that it mirrors the gesture table,
+/// navigates by keyboard in row order and closes. Nothing is saved.
+fn check_bindings_window() -> Result<(), String> {
+    unsafe {
+        show_auxiliary(null_mut(), Auxiliary::Bindings);
+        let hwnd = BINDINGS_WINDOW.load(Ordering::Relaxed) as HWND;
+        if hwnd.is_null() {
+            return Err("Cannot create Mouse bindings window".into());
+        }
+        let result = (|| -> Result<(), String> {
+            let bindings = *BINDINGS.lock().unwrap();
+            let mut title = [0u16; 128];
+            let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            if String::from_utf16_lossy(&title[..length as usize])
+                != text("WinRoll RS - Mouse bindings")
+            {
+                return Err("Mouse bindings window has the wrong title".into());
+            }
+            for (row, action) in Action::ALL.into_iter().enumerate() {
+                let length = GetWindowTextW(
+                    GetDlgItem(hwnd, BIND_LABELS + row as i32),
+                    title.as_mut_ptr(),
+                    title.len() as i32,
+                );
+                if String::from_utf16_lossy(&title[..length as usize]) != text(action.label_key()) {
+                    return Err("Mouse bindings row does not name its action".into());
+                }
+                let expected = bindings.get(action);
+                if read_binding_row(hwnd, row) != Some(expected) {
+                    return Err("Mouse bindings window does not reflect the active gestures".into());
+                }
+                for id in [BIND_CLICKS, BIND_MODIFIERS] {
+                    if (IsWindowEnabled(GetDlgItem(hwnd, id + row as i32)) != 0)
+                        != expected.is_some()
+                    {
+                        return Err("Mouse bindings window grays the wrong dropdowns".into());
+                    }
+                }
+            }
+            let choices = |id: i32| SendMessageW(GetDlgItem(hwnd, id), CB_GETCOUNT, 0, 0);
+            if choices(BIND_BUTTONS) != (Button::ALL.len() + 1) as isize
+                || choices(BIND_CLICKS) != Click::ALL.len() as isize
+                || choices(BIND_MODIFIERS) != Modifier::ALL.len() as isize
+            {
+                return Err("Mouse bindings dropdowns do not list every choice".into());
+            }
+            let window_slider = GetDlgItem(hwnd, BIND_INTERVAL_SLIDER);
+            let length = GetWindowTextW(
+                GetDlgItem(hwnd, BIND_INTERVAL_VALUE),
+                title.as_mut_ptr(),
+                title.len() as i32,
+            );
+            if SendMessageW(window_slider, TBM_GETRANGEMIN, 0, 0) != Bindings::MIN_INTERVAL as isize
+                || SendMessageW(window_slider, TBM_GETRANGEMAX, 0, 0)
+                    != Bindings::MAX_INTERVAL as isize
+                || SendMessageW(window_slider, TBM_GETPOS, 0, 0) != bindings.interval as isize
+                || String::from_utf16_lossy(&title[..length as usize])
+                    != format!("{} {}", bindings.interval, text("ms"))
+                || (IsWindowVisible(GetDlgItem(hwnd, BIND_NOTE)) != 0) != bindings.any_double()
+            {
+                return Err(
+                    "Mouse bindings window lost the window slider or the latency note".into(),
+                );
+            }
+            // Live language switching re-translates the window without losing selections.
+            let original_language = localization::preference();
+            for (preference, _) in localization::choices() {
+                localization::set_preference(preference);
+                refresh_bindings_language(hwnd);
+                let mut label = [0u16; 128];
+                let title_length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+                let label_length = GetWindowTextW(
+                    GetDlgItem(hwnd, BIND_LABELS),
+                    label.as_mut_ptr(),
+                    label.len() as i32,
+                );
+                if String::from_utf16_lossy(&title[..title_length as usize])
+                    != text("WinRoll RS - Mouse bindings")
+                    || String::from_utf16_lossy(&label[..label_length as usize])
+                        != text(Action::Roll.label_key())
+                    || read_binding_row(hwnd, 0) != Some(bindings.get(Action::Roll))
+                {
+                    localization::set_preference(original_language);
+                    refresh_bindings_language(hwnd);
+                    return Err("Live language switch lost the translated bindings window".into());
+                }
+            }
+            localization::set_preference(original_language);
+            refresh_bindings_language(hwnd);
+            // Keyboard order follows the rows: button, click, modifier, next row.
+            let mut focus = GetDlgItem(hwnd, BIND_BUTTONS);
+            if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() != focus {
+                return Err("Mouse bindings window does not focus the first dropdown".into());
+            }
+            for id in [BIND_CLICKS, BIND_MODIFIERS, BIND_BUTTONS + 1] {
+                let tab = MSG {
+                    hwnd: focus,
+                    message: WM_KEYDOWN,
+                    wParam: 9, // VK_TAB
+                    ..Default::default()
+                };
+                if IsDialogMessageW(hwnd, &tab) == 0 {
+                    return Err("Mouse bindings keyboard navigation stopped".into());
+                }
+                focus = GetDlgItem(hwnd, id);
+                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() != focus {
+                    return Err("Mouse bindings keyboard navigation skipped a dropdown".into());
+                }
+            }
+            let close = GetDlgItem(hwnd, BIND_CLOSE);
+            SendMessageW(hwnd, WM_COMMAND, BIND_CLOSE as usize, close as isize);
+            if BINDINGS_WINDOW.load(Ordering::Relaxed) != 0 || IsWindow(hwnd) != 0 {
+                return Err("Close did not destroy the Mouse bindings window".into());
+            }
+            Ok(())
+        })();
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        result?;
+    }
+    log(
+        "PASS Mouse bindings window mirrors gestures, interval, latency note, keyboard navigation and Close",
+    );
+    Ok(())
 }
 
 fn check_options_window() -> Result<(), String> {
     let enabled = crate::startup::enabled().map_err(|error| error.to_string())?;
     // Read the real preference, but never click the checkbox or change startup in this UI check.
     unsafe {
-        show_auxiliary(null_mut(), true);
+        show_auxiliary(null_mut(), Auxiliary::Options);
         let hwnd = OPTIONS_WINDOW.load(Ordering::Relaxed) as HWND;
         if hwnd.is_null() {
             return Err("Cannot create Options window".into());
@@ -3636,7 +4512,7 @@ fn check_options_window() -> Result<(), String> {
             let checkbox = GetDlgItem(hwnd, 3);
             let close = GetDlgItem(hwnd, 2);
             let slider = GetDlgItem(hwnd, 4);
-            let ignore_middle = GetDlgItem(hwnd, 7);
+            let bindings_button = GetDlgItem(hwnd, 7);
             let as_icon = GetDlgItem(hwnd, 10);
             let as_menu = GetDlgItem(hwnd, 11);
             let language = GetDlgItem(hwnd, 13);
@@ -3645,7 +4521,7 @@ fn check_options_window() -> Result<(), String> {
             if language.is_null() || SendMessageW(language, CB_GETCOUNT, 0, 0) != choice_count {
                 return Err("Language dropdown does not contain all registered choices".into());
             }
-            show_auxiliary(null_mut(), false);
+            show_auxiliary(null_mut(), Auxiliary::About);
             let about = ABOUT_WINDOW.load(Ordering::Relaxed) as HWND;
             for (index, (preference, _)) in localization::choices().enumerate() {
                 SetFocus(language);
@@ -3670,6 +4546,7 @@ fn check_options_window() -> Result<(), String> {
                 }
                 for (control, expected) in [
                     (GetDlgItem(hwnd, 12), text("&Language")),
+                    (bindings_button, text("&Mouse bindings...")),
                     (sound, text("&Sound effects")),
                     (close, text("Close")),
                     (GetDlgItem(about, 1), text("Close")),
@@ -3705,11 +4582,15 @@ fn check_options_window() -> Result<(), String> {
             {
                 return Err("Options does not reflect the minimize to tray preference".into());
             }
-            if ignore_middle.is_null()
-                || (SendMessageW(ignore_middle, BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
-                    != IGNORE_MIDDLE.load(Ordering::Relaxed)
+            // System classes are registered in canonical case ("Button"), whatever case
+            // CreateWindowExW was given.
+            let mut class = [0u16; 16];
+            let length = GetClassNameW(bindings_button, class.as_mut_ptr(), class.len() as i32);
+            if bindings_button.is_null()
+                || !String::from_utf16_lossy(&class[..length.max(0) as usize])
+                    .eq_ignore_ascii_case("BUTTON")
             {
-                return Err("Options does not reflect the ignore middle mouse preference".into());
+                return Err("Options does not offer the mouse bindings window".into());
             }
             if sound.is_null()
                 || (SendMessageW(sound, BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
@@ -3732,7 +4613,7 @@ fn check_options_window() -> Result<(), String> {
             {
                 return Err("Options does not reflect the saved startup preference".into());
             }
-            show_auxiliary(null_mut(), true);
+            show_auxiliary(null_mut(), Auxiliary::Options);
             if OPTIONS_WINDOW.load(Ordering::Relaxed) != hwnd as isize {
                 return Err("Options menu item opened a duplicate Options window".into());
             }
@@ -3744,12 +4625,12 @@ fn check_options_window() -> Result<(), String> {
                 ..Default::default()
             };
             if IsDialogMessageW(hwnd, &tab) == 0
-                || windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() != ignore_middle
+                || windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() != bindings_button
             {
-                return Err("Options keyboard navigation did not focus ignore middle mouse".into());
+                return Err("Options keyboard navigation did not focus mouse bindings".into());
             }
             let tab = MSG {
-                hwnd: ignore_middle,
+                hwnd: bindings_button,
                 ..tab
             };
             if IsDialogMessageW(hwnd, &tab) == 0

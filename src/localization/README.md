@@ -20,7 +20,8 @@ only necessary when adding or editing translations.
    Use an empty list if automatic Windows-language matching is not yet available.
 4. In each message pair, keep the first string (the English key) unchanged and
    translate the second. Preserve placeholders such as `{version}`, `{percent}`,
-   `{name}` and `{error}`, and newline escapes such as `\n`.
+   `{name}`, `{error}`, `{action}`, `{target}`, `{min}` and `{max}`, and newline
+   escapes such as `\n`.
    An ampersand marks a keyboard shortcut: choose an appropriate letter or retain
    a suffix such as `(&L)`. Use `&&` for a literal ampersand.
 5. In `src/localization.rs`, add `mod fr;` and add `fr::LANGUAGE` to
@@ -38,7 +39,7 @@ Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
 placeholders, Windows-language mappings, and live switching for every registered
 language. Unknown languages or untranslated messages fall back to English.
 
-Build with `cargo build --release --locked`, then check Options, About and tray
-menus visually, including keyboard navigation and longer labels. Changes must
+Build with `cargo build --release --locked`, then check Options, Mouse bindings, About
+and tray menus visually, including keyboard navigation and longer labels. Changes must
 appear without restarting, and the selection must survive an application restart.
 Chinese translations remain initial drafts awaiting language review.
